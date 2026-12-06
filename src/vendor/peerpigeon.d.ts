@@ -580,6 +580,12 @@ interface MeshSignaling {
     send(envelope: Record<string, unknown>): boolean;
 }
 
+type SigningIdentity = {
+    peerId: string;
+    publicKey: string;
+    privateKey: string;
+};
+
 type GossipProtocolOptions = {
     /** Maximum number of re-propagation hops for a message. */
     maxHops?: number;
@@ -753,6 +759,9 @@ type GossipMessage = {
     spread?: GossipSpreadEnvelope;
     delivery?: GossipDeliveryEnvelope;
     aggregate?: GossipAggregateEnvelope;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    senderKey?: string;
+    sig?: string;
 };
 type DirectMessage = {
     id: string;
@@ -767,6 +776,9 @@ type DirectMessage = {
     path?: string[];
     originConfigId?: string;
     originViewId?: string;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    fromKey?: string;
+    sig?: string;
 };
 type GossipStats = {
     totalMessagesTracked: number;
@@ -787,6 +799,8 @@ interface MeshLike {
     }) => void): void;
     on(event: 'peer:connected' | 'peer:disconnected', handler: (peerId: string) => void): void;
     getClientId(): string | null;
+    /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
+    getPeerIdentity?(): SigningIdentity | null;
     getConnectedPeers(): string[];
     /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
     getLinkRttMs?(peerId: string): number | null;
@@ -889,6 +903,14 @@ declare class GossipProtocol {
     /**
      * Broadcast an application payload using gossip-style re-propagation.
      */
+    private ownIdentity;
+    private static gossipText;
+    private static directText;
+    /** Messages refused because the peer they name did not sign them. */
+    private forgedMessages;
+    getForgedMessageCount(): number;
+    /** Whether this peer should take a message said to be from `sender`, signed as given. */
+    private signatureHolds;
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
     /**
      * Broadcast with delivery tracking enabled for the known-peer snapshot.
@@ -2435,6 +2457,8 @@ type PeerCapacityAdvertisement = {
     maxPeers: number;
     connectedPeers: number;
     updatedAt: number;
+    /** The peer's own signature over it (peer-sign.ts), passed on with it. */
+    sig?: string;
 };
 type PeerCapacitySnapshot = PeerCapacityAdvertisement & {
     peerId: string;
@@ -2837,11 +2861,19 @@ declare class PartialMesh {
      */
     private emit;
     private renewLocalMembership;
+    /** This peer's own record, signed by its identity (when it has one). */
+    private signedOwnRecord;
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    private readonly memberKeyById;
+    /** Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test). */
+    private signedBy;
     private isMembershipRecordNewer;
     private mergeMembershipRecord;
     private rebuildGlobalMembership;
     private pruneMembershipRecords;
     private membershipRecordsForWire;
+    private lastSigned;
+    private signedOnce;
     private sendMembership;
     private membershipBroadcastAtMs;
     private membershipBroadcastTimer;
