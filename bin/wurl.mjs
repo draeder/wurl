@@ -651,7 +651,7 @@ const onEvent = (event) => {
 };
 
 for (let i = 0; i < PEERS; i += 1) {
-  peers.push(startPeer({ target: { ...target, signalUrl: target.signalUrls[i % target.signalUrls.length] }, maxConnect: CONNECT, payload: opt.data ?? null, verbose: opt.verbose, onEvent }));
+  peers.push(await startPeer({ target: { ...target, signalUrl: target.signalUrls[i % target.signalUrls.length] }, maxConnect: CONNECT, payload: opt.data ?? null, verbose: opt.verbose, onEvent }));
 }
 
 const started = performance.now();

@@ -1,21 +1,19 @@
 // One wurl peer: freertc's PSP client with werift underneath, every step
 // timed from the moment the peer starts.
-import { createSignalingClient } from 'freertc/client';
+import { createPeerIdentity, createSignalingClient } from 'freertc/client';
 
 const PING = 'wurl-ping';
 const PONG = 'wurl-pong';
 
-function randomPeerId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 /**
  * Start a peer. `onEvent(event)` gets { at, peer, type, ...details } for each
  * step: status, registered, peers, dial, connected, failed, closed, data, rtt, log.
- * Returns { id, state, stop() }.
+ * Resolves with { id, state, stop() }. Its peer ID is the hash of a key it makes (freertc's peer identity):
+ * it proves the ID to the relay and signs its signaling, as every peer must.
  */
-export function startPeer({ target, maxConnect = 4, payload = null, pingEveryMs = 500, verbose = false, onEvent = () => {} }) {
-  const id = randomPeerId();
+export async function startPeer({ target, maxConnect = 4, payload = null, pingEveryMs = 500, verbose = false, onEvent = () => {} }) {
+  const identity = await createPeerIdentity();
+  const id = identity.peerId;
   const started = performance.now();
   const at = () => (performance.now() - started) / 1000;
   const state = {
@@ -69,6 +67,7 @@ export function startPeer({ target, maxConnect = 4, payload = null, pingEveryMs 
   };
 
   client = createSignalingClient({
+    identity,
     peerId: id,
     networkId: target.network,
     roomId: target.room,
