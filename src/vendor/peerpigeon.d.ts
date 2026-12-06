@@ -1,3 +1,5 @@
+import { PeerIdentity } from 'freertc/client';
+
 /**
  * A storage server's history of its rooms: how many peers were in each room it keeps, over time. A room's
  * peers link to its closest storage servers and ask to hear of its changes (they 'watch' it), so a server
@@ -89,6 +91,8 @@ declare const STORAGE_SERVER_ROOM = "servers";
 declare const STORAGE_SERVER_ROLE = "storage";
 /** Servers per room. */
 declare const STORAGE_REPLICAS = 3;
+/** Reserved messages between neighbours on an app's mesh, for blobs (never seen by the app). */
+declare const BLOB_SWARM_TYPE = "pp-blob-swarm";
 /** One record as a server keeps it. Every field is a hash or ciphertext, except `at` and `once`. */
 interface ServerRecord {
     /** sha256 of the room's secret: which room. */
@@ -105,6 +109,11 @@ interface ServerRecord {
     wh: string;
     /** Write-once (frozen). */
     once?: boolean;
+    /**
+     * When this server took it (its own clock, ms): a reader that has a room's pages store asks only for what came
+     * after the pages store was folded (list `since`), whatever clocks the writers keep.
+     */
+    seen?: number;
     /** A user record's owner (its signing key): only writes it signs replace it. */
     owner?: string;
     /** The owner's signature of ownerText(this record). */
@@ -130,6 +139,48 @@ declare function openBlob(hash: string, sealed: Uint8Array): Promise<Uint8Array 
 declare function ownedRoomOf(owner: string): Promise<string>;
 /** A room id: 64 hex (a shared room), or 'o' and 64 hex (an owned room). */
 declare function validRoom(v: unknown): v is string;
+/** The app's own node, as the swarm uses it (see StorageServerLink.swarm). */
+interface SwarmHost {
+    getConnectedPeers(): string[];
+    /** A reserved message to a linked neighbour; false when it can't go. */
+    sendDirect(peerId: string, data: Record<string, unknown>): boolean;
+    /** Bytes in one binary frame to a linked neighbour (it arrives with `bytes` in the data). */
+    sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
+    /** Reserved swarm messages from neighbours (BLOB_SWARM_TYPE). */
+    onMessage(handler: (from: string, data: Record<string, unknown>) => void): void;
+    onPeerGone(handler: (peerId: string) => void): void;
+}
+/** Blobs a page has had, sealed as the servers keep them, by address. */
+interface BlobCache {
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+}
+/** In memory, the most recently used kept up to `maxBytes`. */
+declare class MemoryBlobCache implements BlobCache {
+    private readonly maxBytes;
+    private readonly map;
+    private bytes;
+    constructor(maxBytes?: number);
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+}
+/**
+ * In the browser's IndexedDB, so a page opened again has them at once (and gives them to neighbours):
+ * up to `maxBlobs`, the oldest kept going first, with a small memory cache in front.
+ */
+declare class IndexedDbBlobCache implements BlobCache {
+    private readonly dbName;
+    private readonly maxBlobs;
+    private db;
+    private readonly memory;
+    private puts;
+    constructor(dbName?: string, maxBlobs?: number);
+    private open;
+    get(address: string): Promise<Uint8Array | null>;
+    put(address: string, sealed: Uint8Array): Promise<void>;
+    /** The oldest go once there are more than maxBlobs. */
+    private trim;
+}
 type LinkListener = (event: {
     type: 'servers';
     room: string;
@@ -137,6 +188,15 @@ type LinkListener = (event: {
 } | {
     type: 'changed';
     rec: Omit<ServerRecord, 'wh'>;
+} | {
+    type: 'cleared';
+    server: string;
+    room: string;
+    slots: string[];
+    at: number;
+    sig: string;
+    by: string;
+    erase?: boolean;
 }) => void;
 /**
  * A peer's link to the storage servers: a small PeerPigeon node in the
@@ -226,6 +286,23 @@ declare class StorageServerLink {
      * Resolves true once the server has it, false if it refused or could not be reached.
      */
     revokePass(serverId: string, member: string, sign: (text: string) => Promise<string>, restore?: boolean, waitMs?: number): Promise<boolean>;
+    /** Links to a server if it is not linked yet, waiting up to `waitMs`; whether it is linked. */
+    private linkTo;
+    /** Every record one server holds for a room (links to it first if needed); null if it cannot be reached. */
+    listAt(serverId: string, room: string, waitMs?: number): Promise<Omit<ServerRecord, 'wh'>[] | null>;
+    /**
+     * The owner clears records (by slot) of a room off one of its servers; `sign` signs as the owner. The
+     * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
+     * the room. Resolves with how many it moved, or null if it refused or could not be reached.
+     */
+    /**
+     * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
+     * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+     */
+    clearAt(serverId: string, room: string, slots: string[], sign: (text: string) => Promise<string>, waitMs?: number, options?: {
+        erase?: boolean;
+        by?: string;
+    }): Promise<number | null>;
     /** Writes a record to the room's servers; resolves with how many took it. */
     put(rec: Omit<ServerRecord, 'wh'>, write: string): Promise<number>;
     /** The newest copy of a record the room's servers hold, or null. */
@@ -234,13 +311,64 @@ declare class StorageServerLink {
     private serversForBlob;
     /** Whether any server is known in the scope (linked or not). */
     hasServers(): Promise<boolean>;
-    /** Keeps content on the servers closest to it; resolves with how many took it. */
-    putBlob(bytes: Uint8Array): Promise<number>;
+    /**
+     * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+     * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+     * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+     */
+    putBlob(bytes: Uint8Array, options?: {
+        lease?: boolean;
+    }): Promise<number>;
+    /**
+     * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
+     * starts their time again. Pages put without a lease aren't affected.
+     */
+    renewBlobs(hashes: string[]): Promise<void>;
+    /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+    private putOn;
     /** Servers that answered this page's recent blob reads, newest first. */
     private readonly blobHolders;
     private heldBy;
-    /** Content by its SHA-256 from the servers, checked; null if none has it. */
+    /** Blob asks in a row that a linked server did not answer at all, by server. */
+    private readonly silent;
+    private answered;
+    /**
+     * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+     * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+     * waiting it out.
+     */
+    private unanswered;
+    /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+    private blobFrom;
+    /**
+     * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+     * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+     * it wins. Then kept here, for this page and for neighbours that ask.
+     */
     getBlob(hash: string): Promise<Uint8Array | null>;
+    private swarmHost;
+    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+    cache: BlobCache;
+    /**
+     * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+     * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+     * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+     * nor pass off anything else.
+     */
+    swarm(host: SwarmHost): void;
+    /** The neighbours to ask, a few at most. */
+    private swarmPeers;
+    private askPeer;
+    private onSwarm;
+    /**
+     * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
+     * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
+     * `since`, or one from before `since` existed, answers with everything it holds.
+     */
+    listSince(room: string, tag: string | undefined, since: Record<string, number>): Promise<{
+        recs: Omit<ServerRecord, 'wh'>[];
+        now: Record<string, number>;
+    }>;
     /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
     list(room: string, tag?: string): Promise<Omit<ServerRecord, 'wh'>[]>;
 }
@@ -258,6 +386,27 @@ interface ServerRecordStore {
         count: number;
         bytes: number;
     }>;
+    /**
+     * Blobs that expire (a room pages store's pages): `at` is when each was put or last renewed. A blob put once
+     * without a lease is kept for good (another use of the same bytes). A store without these keeps every
+     * blob for good.
+     */
+    leaseBlob?(address: string, at: number): Promise<void>;
+    keepBlob?(address: string): Promise<void>;
+    /** Whether a blob expires, and when it was last renewed (null: kept for good, or not here). */
+    blobLease?(address: string): Promise<number | null>;
+    /** The expiring blobs not renewed since `before`, taken out of the store. */
+    dropExpiredBlobs?(before: number): Promise<string[]>;
+    /**
+     * Clearing (asked by the server's owner): takes these slots' records out (a real server moves them aside
+     * rather than deleting them), keeps that they were cleared at `at`, and resolves with how many it had.
+     * A store without it can't be cleared.
+     */
+    remove?(room: string, slots: string[], at: number, options?: {
+        erase?: boolean;
+    }): Promise<number>;
+    /** When a slot was last cleared (0: never); a record as old or older is not taken again. */
+    clearedAt?(room: string, slot: string): Promise<number>;
 }
 declare class MemoryServerRecordStore implements ServerRecordStore {
     private readonly byRoom;
@@ -273,6 +422,16 @@ declare class MemoryServerRecordStore implements ServerRecordStore {
         count: number;
         bytes: number;
     }>;
+    private readonly leases;
+    leaseBlob(address: string, at: number): Promise<void>;
+    keepBlob(address: string): Promise<void>;
+    blobLease(address: string): Promise<number | null>;
+    dropExpiredBlobs(before: number): Promise<string[]>;
+    private readonly clearedMap;
+    remove(room: string, slots: string[], at: number, _options?: {
+        erase?: boolean;
+    }): Promise<number>;
+    clearedAt(room: string, slot: string): Promise<number>;
 }
 /**
  * What a server's owner signs to ask it for its stats: the server's peer id and the time, so the ask is
@@ -299,6 +458,12 @@ interface StatsPass {
     gsig: string;
 }
 interface StorageServerOptions {
+    /**
+     * How many days a room pages store's page is kept after it was last put or renewed (7 by default). Readers and
+     * folders renew the pages of the pages stores they use; a room whose pages store went is read from its records, and
+     * its next fold makes a new pages store. Other blobs (files, media) are kept for good.
+     */
+    pageDays?: number;
     /**
      * The signing key of the account that runs this server (a PigeonIdP account's `pub`), or a function
      * giving it. Anyone can ask a server who its owner is; only the owner gets its stats.
@@ -363,10 +528,13 @@ declare class StorageServer {
     /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
     private readonly followers;
     private sampler;
+    private sweeper;
     constructor(node: PeerPigeonNode, store?: ServerRecordStore, options?: StorageServerOptions);
     /** Called with each record this server takes (a write, or one handed to it). */
     onRecord(listener: (rec: ServerRecord) => void): void;
     start(): Promise<void>;
+    /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
+    dropOldPages(now?: number): Promise<number>;
     /** The server's numbers to those following them, when they changed. */
     private sendStats;
     /** Once a minute: how many are in each room watched here (people, and peers with a role). */
@@ -411,6 +579,12 @@ interface MeshSignaling {
     canRoute(peerId: string): boolean;
     send(envelope: Record<string, unknown>): boolean;
 }
+
+type SigningIdentity = {
+    peerId: string;
+    publicKey: string;
+    privateKey: string;
+};
 
 type GossipProtocolOptions = {
     /** Maximum number of re-propagation hops for a message. */
@@ -585,6 +759,9 @@ type GossipMessage = {
     spread?: GossipSpreadEnvelope;
     delivery?: GossipDeliveryEnvelope;
     aggregate?: GossipAggregateEnvelope;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    senderKey?: string;
+    sig?: string;
 };
 type DirectMessage = {
     id: string;
@@ -599,6 +776,9 @@ type DirectMessage = {
     path?: string[];
     originConfigId?: string;
     originViewId?: string;
+    /** The sender's public key (its peer ID is a hash of it) and its signature over what does not change on the way. */
+    fromKey?: string;
+    sig?: string;
 };
 type GossipStats = {
     totalMessagesTracked: number;
@@ -619,6 +799,10 @@ interface MeshLike {
     }) => void): void;
     on(event: 'peer:connected' | 'peer:disconnected', handler: (peerId: string) => void): void;
     getClientId(): string | null;
+    /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
+    getPeerIdentity?(): SigningIdentity | null;
+    /** 'transition' (default): unsigned messages from peers that have never signed are still taken. */
+    getIdentityMode?(): 'transition' | 'required';
     getConnectedPeers(): string[];
     /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
     getLinkRttMs?(peerId: string): number | null;
@@ -721,6 +905,19 @@ declare class GossipProtocol {
     /**
      * Broadcast an application payload using gossip-style re-propagation.
      */
+    private ownIdentity;
+    private static gossipText;
+    private static directText;
+    /** Messages refused because the peer they name did not sign them. */
+    private forgedMessages;
+    getForgedMessageCount(): number;
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    private readonly signers;
+    /**
+     * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+     * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+     */
+    private signatureHolds;
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
     /**
      * Broadcast with delivery tracking enabled for the known-peer snapshot.
@@ -976,6 +1173,11 @@ interface StoragePutOptions {
      * hundreds of megabytes that no peer had asked for.
      */
     silent?: boolean;
+    /**
+     * Wait for the room's storage servers to take it (resolves once they have, or found none): for a page
+     * that closes the room right after writing, which would otherwise drop the write on its way to them.
+     */
+    waitForServers?: boolean;
 }
 interface StorageSyncOptions {
     /**
@@ -1041,6 +1243,13 @@ interface StorageOptions extends StorageSyncOptions {
      */
     owner?: string;
     /**
+     * With storage servers: the keys (an app owner's PigeonIdP `pub`, say) whose clears this node honours.
+     * When one of them clears records off a server (console.peerpigeon.io → Apps → Stored data), the server
+     * tells the room, and this node drops its own copies that are as old or older and keeps a tombstone, so
+     * no peer that still has them brings them back. Clears signed by any other key are ignored.
+     */
+    clearers?: string[];
+    /**
      * Signs every change this node makes, and accepts only signed changes from
      * others: a record's signer is who made it, and a user record's owner is
      * its signer's key (its ownerId). PeerPigeonNode passes its key pair.
@@ -1049,7 +1258,27 @@ interface StorageOptions extends StorageSyncOptions {
         pub: string;
         priv: string;
     } | null;
+    /**
+     * With storage servers: the room's records are also kept in a pages store (src/pages.ts, pages-storage.md), and a
+     * reader lists the pages store and only what the servers took after it, not every record. Any peer in the room
+     * folds the records written since into the pages store now and then (`records` of them, or `everyMs` after the
+     * last fold, whichever first; by default 200 and 5 minutes). Nobody's records are removed from the
+     * servers by a fold. false: this peer never folds (it still reads the pages store).
+     */
+    fold?: false | {
+        records?: number;
+        everyMs?: number;
+    };
+    /**
+     * With storage servers: index the room's pages store for search (search()) when this peer starts it. The
+     * first pages store of a room decides; a room without an indexed pages store is searched by reading it all, as list().
+     */
+    search?: boolean;
 }
+/** A record found by search(): how well it matched (BM25; higher is better). */
+type StorageSearchHit<T = unknown> = StorageRecord<T> & {
+    score: number;
+};
 type StorageEvents = {
     change: (event: {
         origin: StorageChangeOrigin;
@@ -1115,9 +1344,29 @@ declare class PeerPigeonStorage {
     private serversReady;
     private readonly serverWaitMs;
     private readonly owner;
+    private readonly clearers;
     private serversWait;
     private serversWaitDone;
     private migrating;
+    /** The room's pages store (pages-storage.md): its records as last folded, and when each server had taken them. */
+    private pages;
+    private pagesSeen;
+    private pagesReadAt;
+    private pagesReading;
+    /** What the next root written says each server's time was (set by a fold just before it writes). */
+    private foldSeen;
+    /** Pages store entries already checked: whether each may be read. */
+    private readonly checkedEntries;
+    /** How much older than the pages store a record must be to count as left out of it (clocks differ). */
+    private readonly searchOption;
+    private healMarginMs;
+    private healEveryMs;
+    private lastRenew;
+    private lastHeal;
+    private folding;
+    private foldTimer;
+    private lastFold;
+    private readonly foldOption;
     private readonly onGossipMessageBound;
     private readonly instanceId;
     private crossTabChannel;
@@ -1153,6 +1402,31 @@ declare class PeerPigeonStorage {
     delete(space: StorageSpace, key: string): Promise<boolean>;
     deleteSystem(space: StorageSpace, key: string): Promise<boolean>;
     list(space: StorageSpace): Promise<StorageRecord[]>;
+    /**
+     * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
+     * With the room's pages store (pages-storage.md) only the pages-store pages that page needs are read, plus what the servers
+     * took after the pages store; without one, the whole space is read, as list() does. next: the key to ask
+     * after for the following page, or null at the end.
+     */
+    listPage(space: StorageSpace, options?: {
+        after?: string;
+        limit?: number;
+    }): Promise<{
+        records: StorageRecord[];
+        next: string | null;
+    }>;
+    /**
+     * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
+     * first. Uses the room's pages store's index where the room has one (search: true), and reads the rest:
+     * what the servers took after the pages store, and, for a room without an indexed pages store, everything.
+     */
+    search<T = unknown>(space: StorageSpace, query: string, options?: {
+        limit?: number;
+    }): Promise<StorageSearchHit<T>[]>;
+    /** The newest change to each of a space's keys that the servers took after the room's pages store. */
+    private recentOf;
+    /** A record as list() gives it. */
+    private recordOf;
     close(): Promise<void>;
     /** Who this node acts as in a space: its signing key when it signs (a user record's owner), else its user id. */
     private actorFor;
@@ -1175,6 +1449,12 @@ declare class PeerPigeonStorage {
      * read (a new browser, slow to reach them) gets the room's records all the same.
      */
     private pullFromServers;
+    /**
+     * The owner erasing this owned room from its storage servers: every record of it they keep (and its
+     * deletes) goes for good, not set aside, signed with the owner's key. Pages reading the room drop it.
+     * How many records went; null when no server could be asked or none took it (an older server, say).
+     */
+    eraseFromServers(waitMs?: number): Promise<number | null>;
     /**
      * Sign this peer's changes as an account from now on: its keys (after the
      * person signs in), so what they write is theirs on every device they sign
@@ -1205,11 +1485,52 @@ declare class PeerPigeonStorage {
     private slotOf;
     /** Sends one change to the room's servers; resolves with how many took it. */
     private pushToServers;
+    /**
+     * Records cleared off a server by a key this node trusts to clear (clearers): its copies of them as old
+     * or older go, each with a tombstone so a peer that still has one does not bring it back.
+     */
+    private applyServerClear;
     /** A record from a server: decrypted, checked like any change from the mesh, and kept here. */
     private applyServerRecord;
     private readFromServers;
     /** The records of a space the room's servers keep, decrypted (not kept here). */
     private listFromServers;
+    /** Where the room's pages store's root is kept on the servers: a slot and space of its own, apart from records. */
+    private pagesSlot;
+    /** The pages store's root as a record on the servers, sealed for the room like records are. */
+    private pagesRoom;
+    /** The room's pages store as the servers have it now (read again at most every two seconds), or null. */
+    private roomPages;
+    /**
+     * Once a day from here: the pages store's pages renewed on the servers (they drop pages nobody renews). A pages store
+     * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
+     */
+    private renewPages;
+    /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
+    private scheduleFold;
+    /**
+     * Folds the records the room's servers took since the pages store was last folded into it: the newest
+     * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
+     * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
+     * from the servers. Resolves with how many were folded, or null when there was nothing to do.
+     */
+    fold(force?: boolean): Promise<number | null>;
+    /**
+     * Whether a pages store entry may be read as a record: signed by whoever may write it (its owner for a user
+     * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
+     * unsigned entry. Checked once for each signature.
+     */
+    private pagesEntryOk;
+    /**
+     * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
+     * readers would then not see it (they ask the servers only for what came after the pages store). Once an hour
+     * (and on the first fold here), every record of the room's servers that this node signed, and that the
+     * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+     */
+    private healOwn;
+    /** Whether the pages store was folded after this time (a record written before it should be in it). */
+    private pagesHasPassed;
+    private foldNow;
     /**
      * The room's servers came up: everything kept here (but private) goes to
      * them, and, once they hold it, what this node does not use is dropped here.
@@ -1415,6 +1736,13 @@ interface CryptoMeshLike {
     }) => void): void;
     getClientId(): string | null;
     getConnectedPeers(): string[];
+    /** The peer's identity (freertc): its peer ID is a hash of its key. Signs which keys are this peer's. */
+    getPeerIdentity?(): {
+        peerId: string;
+        publicKey: string;
+        privateKey: string;
+    } | null;
+    getIdentityMode?(): 'transition' | 'required';
 }
 interface CryptoGossipLike {
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
@@ -1457,6 +1785,16 @@ declare class PeerPigeonCryptoProtocol {
     private readonly keyExchangeTimers;
     private readonly onPeerConnectedBound;
     private readonly onSignalingConnectedBound;
+    /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
+    private signedLocalInfo;
+    private signLocalInfo;
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    private readonly signedKeyPeers;
+    /**
+     * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+     * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+     */
+    private acceptPublicInfo;
     constructor(mesh: CryptoMeshLike, gossip: CryptoGossipLike, options: PeerPigeonCryptoOptions);
     init(): Promise<void>;
     getKeyPair(): Readonly<PeerPigeonKeyPair>;
@@ -1485,7 +1823,10 @@ declare class PeerPigeonCryptoProtocol {
     private loadStoredKeyPair;
     private persistKeyPair;
     private registerLocalKey;
+    /** What this peer hands out: its keys signed by its identity (null until signed for its current ID). */
     private localPublicInfoPayload;
+    /** This peer's own keys, as it keeps them for itself. */
+    private ownPublicInfo;
     /** True when the neighbour took the frame. A neighbour is addressed whatever the membership view says. */
     private sendPublicInfoDirect;
     /**
@@ -1510,6 +1851,424 @@ declare class PeerPigeonCryptoProtocol {
 
 /** Deterministic SHA-1 hex for compact, non-routing public display IDs. */
 declare function sha1Hex(value: unknown): string;
+
+type MediaQuality = 'auto' | 'high' | 'medium' | 'low';
+interface MediaPublishOptions {
+    name?: string;
+    /** The high level's size; medium is half, low a quarter. */
+    width?: number;
+    height?: number;
+    /**
+     * The most the high level is, scaled down to fit (1280×720 unless set). A shared screen wants more:
+     * 1920×1200, say, so its text can be read.
+     */
+    maxWidth?: number;
+    maxHeight?: number;
+    fps?: number;
+    /** The high level's bitrate, bits a second. */
+    bitrate?: number;
+    /** Viewers fed by the source itself; more are fed by viewers. */
+    maxChildren?: number;
+    /** Encode medium and low as well (on by default). */
+    levels?: boolean;
+}
+/** What to send: a camera track, or a playing <video>; a microphone track, or a playing <audio>/<video>. */
+interface MediaPublishInput {
+    video?: MediaStreamTrack | HTMLVideoElement;
+    audio?: MediaStreamTrack | HTMLMediaElement;
+}
+/** A video level: 0 low, 1 medium, 2 high. */
+interface MediaLevel {
+    level: number;
+    width: number;
+    height: number;
+    fps: number;
+    kbps: number;
+}
+interface MediaStreamInfo {
+    id: string;
+    source: string;
+    name: string;
+    video: boolean;
+    audio: boolean;
+    /** The video's levels, low to high. */
+    levels: MediaLevel[];
+    width: number;
+    height: number;
+    fps: number;
+    /** Announced in the last few seconds. */
+    live: boolean;
+}
+interface MediaStats {
+    id: string;
+    role: 'source' | 'viewer';
+    parent: string | null;
+    children: string[];
+    /** Hops from the source (1: fed by it). */
+    depth: number;
+    fps: number;
+    kbps: number;
+    /** The level shown here (viewer), or the levels being encoded (source). */
+    level: string | null;
+    levels: string[];
+    quality: MediaQuality | null;
+    audio: boolean;
+    audioKbps: number;
+    /** Capture to arrival, through every hop, clock-corrected (approximate). */
+    delayMs: number | null;
+    /** Average time a frame spends in this peer before it goes on to the children. */
+    forwardMs: number | null;
+    framesDropped: number;
+    keyRequests: number;
+    /** The last time a parent was lost and the stream came back: how long it took. */
+    lastRecoveryMs: number | null;
+    recoveries: number;
+}
+/** What MediaStreams needs of a PeerPigeonNode. */
+interface MediaHost {
+    mesh: {
+        getClientId(): string | null;
+        getConnectedPeers(): string[];
+        on(event: string, handler: (...args: any[]) => void): void;
+        openSideChannel(peerId: string, name: string, init?: any): RTCDataChannel | null;
+    };
+    gossip: {
+        broadcast(data: unknown): string;
+        sendDirect(peerId: string, data: unknown, options?: {
+            connectedOnly?: boolean;
+        }): string | null;
+        on(event: string, handler: (...args: any[]) => void): void;
+    };
+    connectToPeer(peerId: string): void;
+}
+type Listener$1 = (...args: any[]) => void;
+declare class MediaStreams {
+    private readonly host;
+    private readonly published;
+    private readonly watching;
+    private readonly streams;
+    /** Clock offsets to sources: their clock minus ours, ms, from the quickest recent exchange. */
+    private readonly offsets;
+    private readonly offsetSamples;
+    private readonly listeners;
+    private readonly timers;
+    private readonly pendingAttach;
+    constructor(host: MediaHost);
+    /** Whether this browser can send or receive video (WebCodecs). */
+    static supported(): boolean;
+    /** Whether this browser can send or receive audio (WebCodecs' AudioEncoder and AudioDecoder, and AudioWorklet). */
+    static audioSupported(): boolean;
+    on(event: 'streams' | 'stats', handler: Listener$1): void;
+    off(event: 'streams' | 'stats', handler: Listener$1): void;
+    /** The streams announced in the room (this peer's own too). */
+    list(): MediaStreamInfo[];
+    stats(): MediaStats[];
+    /** The source's tree, as it knows it: who feeds whom. */
+    tree(id: string): {
+        peerId: string;
+        parent: string;
+        depth: number;
+    }[];
+    /**
+     * Send video, audio or both: a camera or microphone track, or a <video>/<audio> playing a file (the
+     * stream follows it: pause, seek). A track given alone is taken as video or audio by its kind.
+     */
+    publish(input: MediaStreamTrack | MediaPublishInput, options?: MediaPublishOptions): Promise<string>;
+    unpublish(id: string): void;
+    /** The levels the source's children need, and so the ones it encodes. */
+    private wantedLevels;
+    private encodeTick;
+    private openEncoder;
+    private startAudioSend;
+    /** The source picks a parent for a joining viewer. */
+    private pickParent;
+    /**
+     * Watch a stream. Video frames go to onFrame (draw them, then frame.close()); audio plays here. Call
+     * it from a click or a key press: browsers start sound only then.
+     */
+    watch(id: string, onFrame: ((frame: any) => void) | null, options?: {
+        quality?: MediaQuality;
+        muted?: boolean;
+    }): void;
+    unwatch(id: string): void;
+    /** Auto, or one level: high, medium or low (the nearest the stream has). */
+    setQuality(id: string, quality: MediaQuality): void;
+    setMuted(id: string, muted: boolean): void;
+    /** The level nearest a quality that the stream has: the highest at or below it, else its lowest. */
+    private levelFor;
+    /** The stream's next level down or up from this one, or null at the end. */
+    private stepLevel;
+    /** The levels this peer needs from its parent: the one it shows, one it is switching to, its children's. */
+    private neededMask;
+    private sendWanted;
+    private switchTo;
+    private levelRx;
+    private resetDecoder;
+    private startAudioReceive;
+    private join;
+    /** Ask the source where to attach; null when it does not answer. */
+    private ask;
+    private lostParent;
+    private onFragment;
+    private onAudioFragment;
+    private requestKey;
+    private report;
+    /** Auto quality, once a second: down after losses, up after a clean stretch. */
+    private adapt;
+    /** A child opened a side channel to this peer: feed it, if this peer has the stream. */
+    private onSideChannel;
+    /** A key frame of a level for a child: the source makes one, a viewer asks its own parent. */
+    private upstreamKey;
+    private onPeerGone;
+    private onControl;
+    private pingSources;
+    private tick;
+    destroy(): void;
+    private emit;
+}
+
+interface SharedFileInfo {
+    id: string;
+    name: string;
+    size: number;
+    type: string;
+    /** Peers announcing the whole file now. */
+    holders: string[];
+    /** Shared by this peer, or downloaded and now shared by it. */
+    mine: boolean;
+}
+interface FileDownload {
+    id: string;
+    name: string;
+    size: number;
+    received: number;
+    /** Peers it is taking pieces from now. */
+    sources: string[];
+    state: 'starting' | 'downloading' | 'done' | 'failed';
+    error?: string;
+    /** Bytes a second, over the last few seconds. */
+    rate: number;
+    file?: Blob;
+}
+interface FilesHost {
+    mesh: {
+        getClientId(): string | null;
+        getConnectedPeers(): string[];
+        on(event: string, handler: (...args: any[]) => void): void;
+        openSideChannel(peerId: string, name: string, init?: any): RTCDataChannel | null;
+    };
+    gossip: {
+        broadcast(data: unknown): string;
+        on(event: string, handler: (...args: any[]) => void): void;
+    };
+    connectToPeer(peerId: string): void;
+}
+type Listener = (...args: any[]) => void;
+declare class FileShares {
+    private readonly host;
+    private readonly held;
+    private readonly known;
+    private readonly active;
+    private readonly listeners;
+    private readonly timer;
+    constructor(host: FilesHost);
+    on(event: 'files' | 'progress', handler: Listener): void;
+    off(event: 'files' | 'progress', handler: Listener): void;
+    /** The files in the room: announced by someone in the last few seconds, or this peer's own. */
+    list(): SharedFileInfo[];
+    downloads(): FileDownload[];
+    /** Share a file with the room. Resolves to its ID once it is hashed (a few seconds for a large one). */
+    share(file: Blob, name?: string): Promise<string>;
+    /** Stop sharing a file (this peer no longer announces or serves it). */
+    unshare(id: string): void;
+    /** The file, from this peer if it has it, else downloaded from the room's holders. */
+    download(id: string): Promise<Blob>;
+    /** Give up a download. */
+    cancel(id: string): void;
+    private hold;
+    private liveHolders;
+    /** Keep a download moving: sources up to MAX_SOURCES, the manifest, then pieces, a few per source. */
+    private pump;
+    private readonly openingSources;
+    private opening;
+    private addSource;
+    private dropSource;
+    private onReply;
+    private counted;
+    private finish;
+    private onSideChannel;
+    private onControl;
+    private onPeerGone;
+    private progress;
+    private tick;
+    destroy(): void;
+    private emit;
+}
+
+/** Where a pages store's pages live (StorageServerLink): blobs named by their SHA-256. */
+interface PagesBlobs {
+    putBlob(bytes: Uint8Array, options?: {
+        lease?: boolean;
+    }): Promise<number>;
+    getBlob(hash: string): Promise<Uint8Array | null>;
+    /** Pages put with a lease, still in use: the servers start their time again. */
+    renewBlobs?(hashes: string[]): Promise<void>;
+}
+/** Where a pages store's root lives (a PeerPigeonStorage room). */
+interface PagesRoom {
+    put(space: 'public', key: string, value: unknown, options?: {
+        waitForServers?: boolean;
+    }): Promise<unknown>;
+    fetch?(space: 'public', key: string): Promise<{
+        value: unknown;
+    } | null>;
+    get(space: 'public', key: string): Promise<{
+        value: unknown;
+    } | null>;
+}
+interface PagesOptions {
+    /** The pages store's name (with the passphrase, it makes the key). */
+    name: string;
+    /** Encrypt the pages store with this passphrase (every device that reads it needs it). */
+    passphrase?: string;
+    /**
+     * Or encrypt it with a secret that is already long and random (a storage room's): its key is made from
+     * it at once, without the slow stretching a passphrase needs.
+     */
+    secret?: string;
+    /** A page's size, roughly (bytes of JSON): 32 KB by default. */
+    pageBytes?: number;
+    /** Index text for search: true by default. */
+    search?: boolean;
+    /**
+     * Pages that expire on the servers unless renewed (renew()): for a pages store whose entries are kept apart
+     * too, as a storage room's are. A pages store that is its entries' only copy keeps its pages for good.
+     */
+    lease?: boolean;
+    /** What of an entry is indexed for search (by default, the whole value): its text is found anywhere in it. */
+    text?: (key: string, value: unknown) => unknown;
+}
+interface PagesRange {
+    /** Keys from this one (included) ... */
+    gte?: string;
+    /** ... or after this one. */
+    gt?: string;
+    /** Up to this one (included) ... */
+    lte?: string;
+    /** ... or before this one. */
+    lt?: string;
+    /** Only keys starting with this. */
+    prefix?: string;
+    limit?: number;
+}
+interface PagesHit<T = unknown> {
+    key: string;
+    score: number;
+    value?: T;
+}
+interface PagesSearchResult<T = unknown> {
+    hits: PagesHit<T>[];
+    total: number;
+    ms: number;
+}
+interface PagesProgress {
+    done: number;
+    total: number;
+    stage: 'reading' | 'indexing' | 'writing';
+}
+/** A word as it is indexed and searched: lower case, no accents, compatible forms folded (ﬁ: fi). */
+declare function pagesTerm(word: string): string;
+/** The words of a text, as indexed. */
+declare function pagesWords(text: string): string[];
+declare class PeerPigeonPages {
+    readonly name: string;
+    readonly encrypted: boolean;
+    private readonly room;
+    private readonly blobs;
+    private readonly pageBytes;
+    private readonly wantSearch;
+    private readonly passphrase;
+    private readonly secret;
+    private key;
+    private root;
+    /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
+    private readonly cache;
+    /** Pages being read now: asked for twice, read once. */
+    private readonly reading;
+    private writing;
+    private readonly textOf;
+    private readonly lease;
+    constructor(room: PagesRoom, blobs: PagesBlobs, options: PagesOptions);
+    private cryptoKey;
+    /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
+    private seal;
+    private open;
+    private putObject;
+    private getObject;
+    /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
+    private readAhead;
+    /** The pages store's root, as the storage servers have it now (a new pages store: an empty one). */
+    load(): Promise<this>;
+    /**
+     * Every page and chunk the pages store's root names, renewed on the servers (a pages store with a lease): resolves
+     * with how many. Whether they could all be read is checked too: false when one is gone.
+     */
+    renew(): Promise<{
+        renewed: number;
+        whole: boolean;
+    }>;
+    /** Starts the pages store again, empty (its pages gone from the servers): written by the next change. */
+    startOver(): void;
+    private rootNow;
+    private saveRoot;
+    private pagesOf;
+    /** The page a key belongs on, and its entries. */
+    private pageFor;
+    private treeGet;
+    /** Entries in key order from where a range starts, across pages, as long as `go` says so. */
+    private treeScan;
+    /**
+     * Changes (sorted by key, one per key) made to a tree: each page they land on is merged with them and
+     * written again as one or more pages; the pages they don't touch stay as they are.
+     */
+    private treeApply;
+    /** One write at a time: each starts from the root the last one left. */
+    private serial;
+    /** How big the pages store is. */
+    stats(): Promise<{
+        entries: number;
+        pages: number;
+        indexEntries: number;
+        indexPages: number;
+        encrypted: boolean;
+        search: boolean;
+        updatedAt: number;
+    }>;
+    /** One entry's value (undefined: no such key). */
+    get<T = unknown>(key: string): Promise<T | undefined>;
+    /** Entries in key order: between keys, or starting with a prefix. */
+    range<T = unknown>(range?: PagesRange): AsyncGenerator<[string, T]>;
+    /** Several entries' values at once (their pages read side by side), in the order asked. */
+    getMany<T = unknown>(keys: string[]): Promise<(T | undefined)[]>;
+    set(key: string, value: unknown): Promise<void>;
+    delete(key: string): Promise<void>;
+    /**
+     * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
+     * deletes its key. Much faster than one at a time: each page is written once.
+     */
+    setMany(entries: Iterable<[string, unknown]> | Record<string, unknown>, onProgress?: (p: PagesProgress) => void): Promise<{
+        written: number;
+        pages: number;
+    }>;
+    /**
+     * Full text search. Words must all be there (in any order); "a phrase" in quotes must be there as
+     * written; a word ending in * matches every word starting with it (lov*). Best first (BM25).
+     */
+    search<T = unknown>(query: string, options?: {
+        limit?: number;
+        values?: boolean;
+    }): Promise<PagesSearchResult<T>>;
+}
 
 /** Payload type of a signaling envelope carried inside a gossip direct frame. */
 declare const MESH_SIGNAL_PAYLOAD_TYPE = "pp-signal-v1";
@@ -1611,6 +2370,12 @@ interface PartialMeshConfig {
      */
     role?: string | null;
     /**
+     * How strictly other peers are held to their IDs (freertc's peer identity). 'transition' (default):
+     * a peer that has signed is never taken unsigned again, and an older peer's unsigned messages still
+     * are. 'required': only signed ones. Switch to 'required' once every peer signs.
+     */
+    identityMode?: 'transition' | 'required';
+    /**
      * Which roles this peer dials on its own: null (default) dials any peer;
      * ['storage'] only peers listed with that role; [] none at all (it still
      * answers dials, and connectToPeer still dials anyone).
@@ -1711,6 +2476,8 @@ type PeerCapacityAdvertisement = {
     maxPeers: number;
     connectedPeers: number;
     updatedAt: number;
+    /** The peer's own signature over it (peer-sign.ts), passed on with it. */
+    sig?: string;
 };
 type PeerCapacitySnapshot = PeerCapacityAdvertisement & {
     peerId: string;
@@ -1783,6 +2550,11 @@ type PartialMeshEvents = {
         meta: Record<string, unknown>;
         bytes: Uint8Array;
     }) => void;
+    'peer:sidechannel': (data: {
+        peerId: string;
+        name: string;
+        channel: RTCDataChannel;
+    }) => void;
     'peer:error': (data: {
         peerId: string;
         error: any;
@@ -1795,12 +2567,19 @@ type PartialMeshEvents = {
 };
 declare class PartialMesh {
     private config;
+    private readonly identityMode;
+    /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+    getIdentityMode(): 'transition' | 'required';
     private readonly role;
     private readonly dialRoles;
     private peers;
     private signalingClient;
     private discoveredPeers;
     private clientId;
+    /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+    private peerIdentity;
+    /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+    getPeerIdentity(): PeerIdentity | null;
     private selfAliases;
     private retiredPeerIds;
     private relayScores;
@@ -2016,6 +2795,17 @@ declare class PartialMesh {
      */
     sendBytes(peerId: string, meta: Record<string, unknown>, bytes: Uint8Array): boolean;
     /**
+     * Another data channel on the WebRTC link to a linked neighbour, for traffic with its own delivery
+     * rules (media: unordered, no retransmits, the default). Null when the peer is not linked over WebRTC.
+     * The neighbour receives it as 'peer:sidechannel'. Relays never carry these.
+     */
+    openSideChannel(peerId: string, name: string, init?: {
+        ordered?: boolean;
+        reliable?: boolean;
+        maxRetransmits?: number;
+        maxPacketLifeTime?: number;
+    }): RTCDataChannel | null;
+    /**
      * Broadcast data to all connected peers
      */
     broadcast(data: string | ArrayBuffer | ArrayBufferView): void;
@@ -2093,11 +2883,22 @@ declare class PartialMesh {
      */
     private emit;
     private renewLocalMembership;
+    /** This peer's own record, signed by its identity (when it has one). */
+    private signedOwnRecord;
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    private readonly memberKeyById;
+    /**
+     * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+     * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+     */
+    private signedBy;
     private isMembershipRecordNewer;
     private mergeMembershipRecord;
     private rebuildGlobalMembership;
     private pruneMembershipRecords;
     private membershipRecordsForWire;
+    private lastSigned;
+    private signedOnce;
     private sendMembership;
     private membershipBroadcastAtMs;
     private membershipBroadcastTimer;
@@ -2142,7 +2943,17 @@ type PeerPigeonNodeOptions = PartialMeshConfig & {
     });
     /** Disabled by default. Pass options to attach encrypted synchronized storage. */
     storage?: false | PeerPigeonNodeStorageOptions;
+    /**
+     * In a browser, on an https site with storage on: the app lists itself in the mesh's directory of apps
+     * (APPS_ROOM on the storage servers), so consoles find it. Its network, its address and a name (the
+     * page's title, or this name); never a room. Once a month at most, from the first visitor. false: not listed.
+     */
+    listApp?: false | {
+        name?: string;
+    };
 };
+/** The storage room where apps list themselves: app/<network>/<host>/<YYYY-MM> → { network, url, name, at }. */
+declare const APPS_ROOM = "pigeon-apps";
 type PeerPigeonNodeMessage = {
     kind: 'broadcast' | 'direct';
     data: unknown;
@@ -2178,6 +2989,7 @@ declare class PeerPigeonNode {
     private readonly signalingOptions;
     private serverLink;
     private linking;
+    private readonly listAppOption;
     private storageUserId;
     private readonly openedStorages;
     private readonly callbacks;
@@ -2206,7 +3018,20 @@ declare class PeerPigeonNode {
             priv: string;
         } | null;
         owner?: string;
+        search?: boolean;
     }): Promise<PeerPigeonStorage>;
+    /**
+     * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
+     * site, written by the first visitor who finds none (a record belongs to whoever wrote it first). Browsers on
+     * https sites only: not a local or test address, not Node.
+     */
+    private listInDirectory;
+    /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
+    private swarmHandler;
+    /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
+    private swarmHost;
+    /** Whether this node's relay answers now (not only being tried). */
+    private relayAnswers;
     private linkServers;
     getConfig(): Readonly<Required<PartialMeshConfig>>;
     updateConfig(patch: Partial<PartialMeshRuntimeConfig>): Readonly<Required<PartialMeshConfig>>;
@@ -2234,6 +3059,25 @@ declare class PeerPigeonNode {
         links: number;
     }[];
     getDiscoveredPeers(): string[];
+    private mediaStreams;
+    private fileShares;
+    /**
+     * Files shared in the room, peer to peer: share a file, list the room's, download one from the peers
+     * that have it (checked piece by piece against its ID). Relays never carry them. Made on first use.
+     */
+    get files(): FileShares;
+    /**
+     * Media streams in the room, with peers as forwarders (a virtual SFU): publish a camera track, watch a
+     * stream. Video goes over side channels on the peers' own links; relays never carry it. Made on first use.
+     */
+    get media(): MediaStreams;
+    /** Another data channel on the WebRTC link to a neighbour (see PartialMesh.openSideChannel). */
+    openSideChannel(peerId: string, name: string, init?: {
+        ordered?: boolean;
+        reliable?: boolean;
+        maxRetransmits?: number;
+        maxPacketLifeTime?: number;
+    }): RTCDataChannel | null;
     /** The role a relay listed this peer with, or null. */
     getPeerRole(peerId: string): string | null;
     /** Dial this peer now, whatever its role. */
@@ -2264,6 +3108,12 @@ declare class PeerPigeonNode {
     /** This node's link to the storage servers (null with storage off, or storage.servers false). */
     get storageServers(): StorageServerLink | null;
     /**
+     * A pages store (src/pages.ts): a sorted key/value store of any size with full text search, its pages kept on
+     * the storage servers. name: which pages store (every device that opens the name opens the same one);
+     * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
+     */
+    openPages(name: string, options?: Omit<PagesOptions, 'name'>): Promise<PeerPigeonPages>;
+    /**
      * A node in the storage servers' scope, on the same relays as this one: for
      * a server (role 'storage', dialing other servers) or a peer's link to them.
      */
@@ -2277,4 +3127,4 @@ declare class PeerPigeonNode {
     private emit;
 }
 
-export { type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };
+export { APPS_ROOM, BLOB_SWARM_TYPE, type CecrConfigSnapshot, type CecrMembershipRecordSnapshot, type CecrOverlaySnapshot, type CecrStateSnapshot, DEFAULT_CLOSE_SIGNALING_RELAY_COUNT, DEFAULT_SIGNALING_SERVERS, type DaySummary, type EncryptedBroadcastPayload, type EncryptedDirectPayload, type FileDownload, FileShares, type GossipAggregateDeliveryStatus, type GossipBroadcastOptions, type GossipDeliveryStatus, type GossipMessage, GossipProtocol, type GossipProtocolOptions, type GossipStats, type HourSummary, IndexedDbBlobCache, MAX_BLOB_BYTES, MESH_SIGNAL_PAYLOAD_TYPE, type MediaPublishOptions, type MediaStats, type MediaStreamInfo, MediaStreams, MemoryBlobCache, MemoryRoomStatsStore, MemoryServerRecordStore, type MinuteSample, NEGOTIATION_ACTIVE_ICE_DEADLINE_MS, NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, NEGOTIATION_OFFER_DEADLINE_MS, type PagesBlobs, type PagesHit, type PagesOptions, type PagesProgress, type PagesRange, type PagesRoom, type PagesSearchResult, PartialMesh, type PartialMeshConfig, type PartialMeshEvents, type PartialMeshRuntimeConfig, type PeerCapacityAdvertisement, type PeerCapacitySnapshot, type PeerConnection, type PeerGraphEdge, type PeerGraphNode, type PeerGraphSnapshot, type PeerPigeonCryptoEvents, type PeerPigeonCryptoOptions, PeerPigeonCryptoProtocol, type PeerPigeonKeyPair, PeerPigeonNode, type PeerPigeonNodeEvents, type PeerPigeonNodeMessage, type PeerPigeonNodeOptions, type PeerPigeonNodeStorageOptions, PeerPigeonPages, PeerPigeonStorage, type PeerPublicKey, RELAY_CANDIDATES, RELAY_SCORE_STORAGE_KEY, RELAY_SWITCH_MARGIN, RELAY_VIRTUAL_IDS, type RelayInfo, type RelayKind, type RelayMeasurement, RelayScoreBook, type RoomCipher, type RoomHistory, type RoomNow, RoomStats, type RoomStatsPoint, type RoomStatsStore, STORAGE_REPLICAS, STORAGE_SERVER_NETWORK, STORAGE_SERVER_ROLE, STORAGE_SERVER_ROOM, type ServerRecord, type ServerRecordStore, type SharedFileInfo, type SharedRelayScore, type SignalingRelayCandidate, type StatsPass, type StorageChangeOrigin, type StorageEvents, type StorageOptions, type StoragePutOptions, type StorageRecord, type StorageRetrieveOptions, type StorageSearchHit, StorageServer, StorageServerLink, type StorageServerOptions, type StorageServerStats, type StorageSpace, type StorageSyncFilterContext, type StorageSyncOptions, type StorageUnsubscribe, blobAddress, chooseRelays, PartialMesh as default, directRelaySupported, discoverClosestSignalingServer, discoverClosestSignalingServers, discoverSignalingRelays, grantText, isHealthy, isMeshSignalPayload, openBlob, ownedRoomOf, packPoints, pagesTerm, pagesWords, rankSignalingServersByDistance, reachableFromThisPage, relayDisplayName, relayNameOf, relayScore, revokeText, roomRoutingKey, sealBlob, selectClosestSignalingServer, sha1Hex, statsText, unpackPoints, validRoom, visitorOf };

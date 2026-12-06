@@ -1,7 +1,7 @@
-// PeerPigeon a99aec8 (https://github.com/PeerPigeon/PeerPigeon), its built dist/index.js.
+// PeerPigeon 65e7e72 (https://github.com/PeerPigeon/PeerPigeon), its built dist/index.js.
 // Refresh with: npm run vendor:peerpigeon (copies ../PeerPigeon/dist/index.js).
 // src/index.ts
-import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME } from "freertc/client";
+import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME, createPeerIdentity, isPeerIdentity } from "freertc/client";
 
 // src/freertc-client-adapter.ts
 import { createSignalingClient, withdrawSignalingIdentity } from "freertc/client";
@@ -103,10 +103,13 @@ var FreeRTCClientAdapter = class {
     }
     this.signalUrls = normalizedSignalUrls;
     this.role = options?.role ?? null;
+    this.identityMode = options?.identityMode ?? "transition";
     this.networkId = options?.networkId ?? "default-session";
     this.roomId = options?.roomId ?? this.networkId;
-    this.requestedPeerId = options?.peerId ?? generateMessageId(32);
-    this.previousPeerId = this.normalizePeerId(options?.previousPeerId) || null;
+    this.identity = options?.identity ?? null;
+    this.requestedPeerId = this.identity?.peerId ?? options?.peerId ?? generateMessageId(32);
+    this.previousIdentity = options?.previousIdentity ?? null;
+    this.previousPeerId = this.normalizePeerId(options?.previousIdentity?.peerId ?? options?.previousPeerId) || null;
     this.previousPeerSignalUrls = Array.from(new Set(
       (options?.previousPeerSignalUrls?.length ? options.previousPeerSignalUrls : normalizedSignalUrls).map((url) => String(url || "").trim()).filter(Boolean)
     ));
@@ -121,6 +124,14 @@ var FreeRTCClientAdapter = class {
     this.addSelfAlias(this.requestedPeerId);
     this.addSelfAlias(this.previousPeerId);
     for (const peerId of this.retiredPeerIds) this.addSelfAlias(peerId);
+  }
+  /** Another data channel on the WebRTC link to a peer (unordered, no retransmits by default); null without one. */
+  openSideChannel(peerId, name, init) {
+    try {
+      return this.client?.openSideChannel?.(peerId, name, init) ?? null;
+    } catch {
+      return null;
+    }
   }
   on(event, handler) {
     this.emitter.on(event, handler);
@@ -175,6 +186,7 @@ var FreeRTCClientAdapter = class {
     for (const signalUrl of this.previousPeerSignalUrls) {
       try {
         this.previousIdentityWithdrawalHandles.push(withdrawSignalingIdentity({
+          identity: this.previousIdentity,
           peerId: this.previousPeerId,
           networkId: this.networkId,
           roomId: this.roomId,
@@ -208,6 +220,8 @@ var FreeRTCClientAdapter = class {
     let nextClient = null;
     const isCurrentClient = () => this.clientGeneration === generation && !this.intentionallyDisconnected;
     nextClient = createSignalingClient({
+      identity: this.identity,
+      identityMode: this.identityMode,
       peerId: this.requestedPeerId,
       networkId: this.networkId,
       roomId: this.roomId,
@@ -216,6 +230,10 @@ var FreeRTCClientAdapter = class {
       trickleIce: this.trickleIce,
       capabilities: this.role ? { role: this.role } : {},
       autoConnect: false,
+      // More channels on a peer's WebRTC link (media), opened in band: the relay never carries them.
+      onSideChannel: (event) => {
+        this.emitter.emit("sidechannel", event);
+      },
       relay: this.relayOnDemand ? { mode: "on-demand", ...this.relayHold ? { hold: this.relayHold } : {} } : {},
       onRelayStateChange: ({ state } = {}) => {
         if (!isCurrentClient()) return;
@@ -376,9 +394,9 @@ var FreeRTCClientAdapter = class {
   }
   /** Re-announce and refresh discovery. `force` skips the budget, for explicit recovery. */
   nudgeSignaling(force = false) {
-    const now = Date.now();
-    this.nudgeTokens = Math.min(NUDGE_BURST, this.nudgeTokens + (now - this.nudgeRefilledAtMs) / this.nudgeIntervalMs);
-    this.nudgeRefilledAtMs = now;
+    const now3 = Date.now();
+    this.nudgeTokens = Math.min(NUDGE_BURST, this.nudgeTokens + (now3 - this.nudgeRefilledAtMs) / this.nudgeIntervalMs);
+    this.nudgeRefilledAtMs = now3;
     if (!force) {
       if (this.nudgeTokens < 1) {
         if (!this.nudgeTimer) {
@@ -430,6 +448,7 @@ var FreeRTCClientAdapter = class {
       return true;
     }
     this.emitter.emit("signaling:log", { message: `[signal] ${reason} recovery: refreshing discovery` });
+    if (!isAttentionChangeOnly(reason)) this.client?.probeSignaling?.(reason);
     this.startRecoveryProbe(reason, true);
     this.nudgeSignaling(true);
     return true;
@@ -513,7 +532,7 @@ var FreeRTCClientAdapter = class {
     return this.peerRoles.get(this.normalizePeerId(peerId)) ?? null;
   }
   handleBootstrapCandidates(candidates) {
-    const now = Date.now();
+    const now3 = Date.now();
     const normalizedCandidates = (Array.isArray(candidates) ? candidates : []).map((candidate) => ({
       peerId: this.normalizePeerId(candidate?.peerId),
       advertisedAt: Number(candidate?.advertisedAt),
@@ -527,14 +546,14 @@ var FreeRTCClientAdapter = class {
     const snapshotPeers = new Set(normalizedCandidates.map(({ peerId }) => peerId));
     const activeSnapshotPeers = /* @__PURE__ */ new Set();
     for (const { peerId, advertisedAt, listedAt } of normalizedCandidates) {
-      this.knownPeerLastSeenAtMs.set(peerId, now);
+      this.knownPeerLastSeenAtMs.set(peerId, now3);
       if (Number.isFinite(advertisedAt)) {
         const previous = this.knownPeerAdvertisedAtMs.get(peerId) ?? Number.NEGATIVE_INFINITY;
         this.knownPeerAdvertisedAtMs.set(peerId, Math.max(previous, advertisedAt));
       }
       const failedAdvertisementAt = this.failedPeerAdvertisementAtMs.get(peerId);
       const hasNewAdvertisement = failedAdvertisementAt == null || Number.isFinite(advertisedAt) && advertisedAt > failedAdvertisementAt;
-      const age = Number.isFinite(listedAt) ? listedAt - advertisedAt : now - advertisedAt;
+      const age = Number.isFinite(listedAt) ? listedAt - advertisedAt : now3 - advertisedAt;
       const isFresh = !Number.isFinite(advertisedAt) || age <= DISCOVERY_ACTIVE_MAX_AGE_MS;
       if (hasNewAdvertisement && isFresh) {
         activeSnapshotPeers.add(peerId);
@@ -544,8 +563,8 @@ var FreeRTCClientAdapter = class {
     const nextPeers = new Set(snapshotPeers);
     for (const peerId of this.knownPeers) {
       if (snapshotPeers.has(peerId)) continue;
-      const lastSeenAt = this.knownPeerLastSeenAtMs.get(peerId) ?? now;
-      if (now - lastSeenAt < DISCOVERY_ABSENCE_GRACE_MS) {
+      const lastSeenAt = this.knownPeerLastSeenAtMs.get(peerId) ?? now3;
+      if (now3 - lastSeenAt < DISCOVERY_ABSENCE_GRACE_MS) {
         nextPeers.add(peerId);
       } else {
         this.knownPeerLastSeenAtMs.delete(peerId);
@@ -1016,6 +1035,66 @@ function sha1Hex(value) {
   return [h0, h1, h2, h3, h4].map((word) => word.toString(16).padStart(8, "0")).join("");
 }
 
+// src/peer-sign.ts
+import { p256 } from "@noble/curves/p256";
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex } from "@noble/hashes/utils";
+var encoder = new TextEncoder();
+function b64UrlToBytes(text) {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error("not base64url");
+  const b642 = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+  return Uint8Array.from(atob(b642), (c) => c.charCodeAt(0));
+}
+function bytesToB64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function publicKeyBytes(publicKey) {
+  const [x, y] = publicKey.split(".");
+  if (!x || !y) throw new Error("not a public key");
+  const xb = b64UrlToBytes(x);
+  const yb = b64UrlToBytes(y);
+  if (xb.length !== 32 || yb.length !== 32) throw new Error("not a P-256 public key");
+  const out = new Uint8Array(65);
+  out[0] = 4;
+  out.set(xb, 1);
+  out.set(yb, 33);
+  return out;
+}
+function signAsPeer(text, privateKey) {
+  const hash = sha256(encoder.encode(text));
+  return bytesToB64Url(p256.sign(hash, b64UrlToBytes(privateKey), { lowS: true }).toCompactRawBytes());
+}
+function verifyAsPeer(text, signature, publicKey) {
+  try {
+    const sig = b64UrlToBytes(signature);
+    if (sig.length !== 64) return false;
+    return p256.verify(sig, sha256(encoder.encode(text)), publicKeyBytes(publicKey), { lowS: true, format: "compact" });
+  } catch {
+    return false;
+  }
+}
+var idByKey = /* @__PURE__ */ new Map();
+function peerIdOfKey(publicKey) {
+  let id = idByKey.get(publicKey);
+  if (!id) {
+    id = bytesToHex(sha256(encoder.encode(JSON.stringify(["freertc-peer", 1, publicKey]))));
+    if (idByKey.size > 1e4) idByKey.clear();
+    idByKey.set(publicKey, id);
+  }
+  return id;
+}
+function signedByPeer(peerId, text, signature, publicKey) {
+  if (typeof signature !== "string" || typeof publicKey !== "string") return false;
+  try {
+    if (peerIdOfKey(publicKey) !== String(peerId).toLowerCase()) return false;
+  } catch {
+    return false;
+  }
+  return verifyAsPeer(text, signature, publicKey);
+}
+
 // src/gossip.ts
 var RELIABLE_REPAIR_TYPE = "pp-gossip-repair-v1";
 var GOSSIP_AGGREGATE_PROTOCOL = "gossip-echo/1";
@@ -1067,6 +1146,10 @@ var _GossipProtocol = class _GossipProtocol {
     this.destroyed = false;
     this.callbacks = {};
     this.peers = /* @__PURE__ */ new Map();
+    /** Messages refused because the peer they name did not sign them. */
+    this.forgedMessages = 0;
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    this.signers = /* @__PURE__ */ new Set();
     this.lastSummaryByPeer = /* @__PURE__ */ new Map();
     this.initialSpreadRepairAtMs = 0;
     this.mesh = mesh;
@@ -1150,6 +1233,38 @@ var _GossipProtocol = class _GossipProtocol {
   /**
    * Broadcast an application payload using gossip-style re-propagation.
    */
+  // ─── Who sent it ──────────────────────────────────────────────────
+  // A message names its sender (gossip) or origin (direct); a peer that has an identity signs what it
+  // originates and takes such a message only when the peer it names signed it. Hops, paths and delivery
+  // bits change on the way and are not signed; everything the sender wrote is.
+  ownIdentity() {
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    return identity && identity.peerId === this.mesh.getClientId() ? identity : null;
+  }
+  static gossipText(m) {
+    return JSON.stringify(["pp-gossip", 1, m.id, m.timestamp, m.sender, m.maxHops, m.data ?? null, m.metadata ?? {}]);
+  }
+  static directText(m) {
+    return JSON.stringify(["pp-direct", 1, m.id, m.from, m.to, m.timestamp, m.maxHops, m.originConfigId ?? null, m.originViewId ?? null, m.data ?? null]);
+  }
+  getForgedMessageCount() {
+    return this.forgedMessages;
+  }
+  /**
+   * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+   * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+   */
+  signatureHolds(sender, text, sig, key) {
+    if (!this.ownIdentity()) return true;
+    if (sig === void 0 && key === void 0 && sender && this.mesh.getIdentityMode?.() !== "required" && !this.signers.has(sender)) return true;
+    if (sender && signedByPeer(sender, text, sig, key)) {
+      if (this.signers.size > 1e4) this.signers.clear();
+      this.signers.add(sender);
+      return true;
+    }
+    this.forgedMessages += 1;
+    return false;
+  }
   broadcast(data, metadata = {}, options = {}) {
     const sender = this.mesh.getClientId();
     const connected = this.mesh.getConnectedPeers();
@@ -1197,6 +1312,11 @@ var _GossipProtocol = class _GossipProtocol {
       ...delivery ? { delivery } : {},
       ...aggregate ? { aggregate } : {}
     };
+    const identity = this.ownIdentity();
+    if (identity && sender) {
+      message.senderKey = identity.publicKey;
+      message.sig = signAsPeer(_GossipProtocol.gossipText(message), identity.privateKey);
+    }
     this.messageLog.set(message.id, {
       timestamp: message.timestamp,
       sender: message.sender,
@@ -1255,8 +1375,8 @@ var _GossipProtocol = class _GossipProtocol {
       this.refreshAggregateState(aggregateState);
     }
     const sentPeers = [];
-    const now = Date.now();
-    const heldMs = Math.max(0, now - (this.messageLog.get(message.id)?.timestamp ?? now));
+    const now3 = Date.now();
+    const heldMs = Math.max(0, now3 - (this.messageLog.get(message.id)?.timestamp ?? now3));
     const transitSoFar = Number.isFinite(message.transitMs) ? Number(message.transitMs) : 0;
     for (const peerId of connectedPeers) {
       const rtt = this.mesh.getLinkRttMs?.(peerId) ?? null;
@@ -1298,6 +1418,7 @@ var _GossipProtocol = class _GossipProtocol {
       return;
     }
     const alreadySeen = this.messageLog.has(message.id);
+    if (!alreadySeen && !this.signatureHolds(message.sender, _GossipProtocol.gossipText(message), message.sig, message.senderKey)) return;
     this.retainGossipMessage(message);
     if (message.delivery) {
       this.registerTrackedDelivery(message, null, true);
@@ -1414,8 +1535,8 @@ var _GossipProtocol = class _GossipProtocol {
     if (envelopeDeadlines.length > 0) return Math.min(...envelopeDeadlines);
     return Number(message.timestamp) + this.deliveryTimeoutMs;
   }
-  canContinueInitialSpread(message, targetPeerId, now = Date.now(), view) {
-    if (now > this.initialSpreadDeadlineAt(message)) return false;
+  canContinueInitialSpread(message, targetPeerId, now3 = Date.now(), view) {
+    if (now3 > this.initialSpreadDeadlineAt(message)) return false;
     const spread = this.validSpreadEnvelope(message);
     if (!spread) return targetPeerId == null;
     if (!targetPeerId) return true;
@@ -1441,17 +1562,17 @@ var _GossipProtocol = class _GossipProtocol {
     );
     return !!aggregateState && aggregateState.settled && aggregateState.confirmedTotal >= expectedSize;
   }
-  recentRetainedMessageIds(targetPeerId, now = Date.now()) {
-    const minRetainedAt = now - this.trackingRetentionMs;
+  recentRetainedMessageIds(targetPeerId, now3 = Date.now()) {
+    const minRetainedAt = now3 - this.trackingRetentionMs;
     const peers = this.canonicalPeerSet();
     const view = { peers, hash: this.canonicalSetHash(peers) };
     const messageIds = [];
     for (const [messageId, retained] of this.retainedMessages) {
       if (retained.retainedAt < minRetainedAt) continue;
       if (retained.viewSize !== peers.length) continue;
-      if (now > this.initialSpreadDeadlineAt(retained.message)) continue;
+      if (now3 > this.initialSpreadDeadlineAt(retained.message)) continue;
       if (this.initialSpreadComplete(retained.message)) continue;
-      if (!this.canContinueInitialSpread(retained.message, targetPeerId, now, view)) continue;
+      if (!this.canContinueInitialSpread(retained.message, targetPeerId, now3, view)) continue;
       messageIds.push(messageId);
     }
     return messageIds.slice(-this.antiEntropySummarySize);
@@ -1462,19 +1583,19 @@ var _GossipProtocol = class _GossipProtocol {
     const connected = new Set(this.mesh.getConnectedPeers());
     const targets = targetPeerId && connected.has(targetPeerId) ? [targetPeerId] : this.selectFanoutPeers(/* @__PURE__ */ new Set(), "anti-entropy");
     if (targets.length === 0) return;
-    const now = Date.now();
+    const now3 = Date.now();
     for (const peerId of targets) {
-      const retainedIds = this.recentRetainedMessageIds(peerId, now);
+      const retainedIds = this.recentRetainedMessageIds(peerId, now3);
       if (retainedIds.length === 0) {
         this.lastSummaryByPeer.delete(peerId);
         continue;
       }
       const last = this.lastSummaryByPeer.get(peerId);
-      const full = !last || targetPeerId != null || now - last.fullAt >= _GossipProtocol.ANTI_ENTROPY_RESEND_MS;
+      const full = !last || targetPeerId != null || now3 - last.fullAt >= _GossipProtocol.ANTI_ENTROPY_RESEND_MS;
       const messageIds = full ? retainedIds : retainedIds.filter((messageId) => !last.told.has(messageId));
       if (messageIds.length === 0) continue;
       if (full) {
-        this.lastSummaryByPeer.set(peerId, { told: new Set(retainedIds), fullAt: now });
+        this.lastSummaryByPeer.set(peerId, { told: new Set(retainedIds), fullAt: now3 });
       } else {
         for (const messageId of messageIds) last.told.add(messageId);
       }
@@ -1563,7 +1684,7 @@ var _GossipProtocol = class _GossipProtocol {
     const existing = this.aggregateStates.get(message.id);
     if (existing) return existing;
     if (message.aggregate.protocol !== GOSSIP_AGGREGATE_PROTOCOL || !Number.isFinite(message.aggregate.deadlineAt) || message.aggregate.deadlineAt <= 0) return null;
-    const now = Date.now();
+    const now3 = Date.now();
     const state = {
       messageId: message.id,
       sender: message.sender,
@@ -1574,7 +1695,7 @@ var _GossipProtocol = class _GossipProtocol {
       maxHops: Math.max(0, Math.floor(Number(message.hops) || 0)),
       settled: false,
       createdAt: message.timestamp,
-      updatedAt: now,
+      updatedAt: now3,
       deadlineAt: message.aggregate.deadlineAt,
       lastSentSignature: "",
       lastStatusSignature: "",
@@ -1695,9 +1816,9 @@ var _GossipProtocol = class _GossipProtocol {
     this.refreshAggregateState(state);
     this.publishAggregateState(state);
   }
-  maintainAggregateDeliveries(now = Date.now()) {
+  maintainAggregateDeliveries(now3 = Date.now()) {
     for (const state of this.aggregateStates.values()) {
-      if (now >= state.deadlineAt && !state.settled) {
+      if (now3 >= state.deadlineAt && !state.settled) {
         for (const [peerId, child] of state.children.entries()) {
           if (child.settled) continue;
           state.children.set(peerId, { ...child, settled: true });
@@ -1727,8 +1848,8 @@ var _GossipProtocol = class _GossipProtocol {
   deliveryBitsToHex(bits) {
     return Array.from(bits, (value) => value.toString(16).padStart(2, "0")).join("");
   }
-  deliveryBitsFromHex(hex, size) {
-    const normalized = String(hex || "").trim().toLowerCase();
+  deliveryBitsFromHex(hex2, size) {
+    const normalized = String(hex2 || "").trim().toLowerCase();
     const byteLength = Math.ceil(size / 8);
     if (!/^[0-9a-f]*$/.test(normalized) || normalized.length !== byteLength * 2) return null;
     const bits = new Uint8Array(byteLength);
@@ -1912,7 +2033,7 @@ var _GossipProtocol = class _GossipProtocol {
     }
     return owner;
   }
-  maintainTrackedDeliveries(now = Date.now()) {
+  maintainTrackedDeliveries(now3 = Date.now()) {
     const self = this.mesh.getClientId();
     if (!self) return;
     for (const state of this.deliveryStates.values()) {
@@ -1920,17 +2041,17 @@ var _GossipProtocol = class _GossipProtocol {
       if (state.message && peers) {
         const selfIndex = peers.indexOf(self);
         if (selfIndex >= 0 && this.setDeliveryBit(state.bits, selfIndex)) {
-          state.updatedAt = now;
+          state.updatedAt = now3;
           this.dirtyDeliveryReceiptIds.add(state.messageId);
           this.emitDeliveryStatus(state);
         }
       }
       const status = this.deliveryStatusForState(state);
       if (status.complete) continue;
-      if (now >= state.deadlineAt) {
+      if (now3 >= state.deadlineAt) {
         if (!state.timedOut) {
           state.timedOut = true;
-          state.updatedAt = now;
+          state.updatedAt = now3;
           this.emitDeliveryStatus(state);
           if (state.sender === self) this.emit("deliveryTimeout", this.deliveryStatusForState(state));
         }
@@ -1938,11 +2059,11 @@ var _GossipProtocol = class _GossipProtocol {
       }
       if (!state.message || !peers) continue;
       for (const targetPeerId of status.pendingPeerIds) {
-        if (!this.canContinueInitialSpread(state.message, targetPeerId, now)) continue;
+        if (!this.canContinueInitialSpread(state.message, targetPeerId, now3)) continue;
         if (this.selectRepairOwner(state, targetPeerId) !== self) continue;
         const attempt = state.repairAttemptsByPeer.get(targetPeerId) ?? { attempts: 0, lastAttemptAt: 0 };
         if (attempt.attempts >= MAX_REPAIR_ATTEMPTS_PER_TARGET) continue;
-        if (now - attempt.lastAttemptAt < this.deliveryRepairIntervalMs) continue;
+        if (now3 - attempt.lastAttemptAt < this.deliveryRepairIntervalMs) continue;
         const repairMessage = {
           ...state.message,
           delivery: this.deliveryEnvelopeForState(state)
@@ -1954,7 +2075,7 @@ var _GossipProtocol = class _GossipProtocol {
         if (repairId) {
           state.repairAttemptsByPeer.set(targetPeerId, {
             attempts: attempt.attempts + 1,
-            lastAttemptAt: now
+            lastAttemptAt: now3
           });
         }
       }
@@ -1981,9 +2102,9 @@ var _GossipProtocol = class _GossipProtocol {
   // ─── Direct / XOR-routed messaging ───────────────────────────────────────
   peerIdToNumeric(peerId) {
     try {
-      const hex = peerId.replace(/-/g, "").toLowerCase();
-      if (hex.length !== CECR_ID_HEX_LENGTH || !/^[0-9a-f]+$/.test(hex)) return null;
-      return BigInt("0x" + hex);
+      const hex2 = peerId.replace(/-/g, "").toLowerCase();
+      if (hex2.length !== CECR_ID_HEX_LENGTH || !/^[0-9a-f]+$/.test(hex2)) return null;
+      return BigInt("0x" + hex2);
     } catch {
       return null;
     }
@@ -2095,17 +2216,17 @@ var _GossipProtocol = class _GossipProtocol {
   }
   hasCecrConsensus(local) {
     if (!this.cecrRequireConsensus) return true;
-    const now = Date.now();
-    if (now - local.updatedAtMs > this.cecrExtremaMaxAgeMs) return false;
+    const now3 = Date.now();
+    if (now3 - local.updatedAtMs > this.cecrExtremaMaxAgeMs) return false;
     const gossipIntervalMs = this.mesh.getCecrMembershipConfig?.().gossipIntervalMs ?? 2e3;
-    if (now - this.cecrViewChangedAtMs < this.cecrConvergenceRounds * gossipIntervalMs) return false;
+    if (now3 - this.cecrViewChangedAtMs < this.cecrConvergenceRounds * gossipIntervalMs) return false;
     if ((this.mesh.getCecrMembershipEquivocations?.().length ?? 0) > 0) return false;
     const configId = this.cecrConfigId();
     const connectedPeers = this.mesh.getConnectedPeers();
     for (const peerId of connectedPeers) {
       const remote = this.cecrRemoteStates.get(peerId);
       if (!remote) return false;
-      if (now - remote.updatedAtMs > this.cecrExtremaMaxAgeMs) return false;
+      if (now3 - remote.updatedAtMs > this.cecrExtremaMaxAgeMs) return false;
       if (remote.configId !== configId || remote.viewId !== local.setHash) return false;
       if (remote.matchingRounds < this.cecrConvergenceRounds) return false;
       if (remote.setHash !== local.setHash) return false;
@@ -2114,20 +2235,20 @@ var _GossipProtocol = class _GossipProtocol {
     }
     return true;
   }
-  cecrNetworkSizeEstimate(now = Date.now()) {
+  cecrNetworkSizeEstimate(now3 = Date.now()) {
     let best = {
       size: Math.max(1, this.canonicalPeerSet().length),
-      observedAt: now
+      observedAt: now3
     };
     const maxAgeMs = this.cecrExtremaMaxAgeMs;
     for (const state of this.aggregateStates.values()) {
-      if (now - state.updatedAt > maxAgeMs) continue;
+      if (now3 - state.updatedAt > maxAgeMs) continue;
       if (state.confirmedTotal > best.size || state.confirmedTotal === best.size && state.updatedAt > best.observedAt) {
         best = { size: state.confirmedTotal, observedAt: state.updatedAt };
       }
     }
     for (const remote of this.cecrRemoteStates.values()) {
-      if (now - remote.networkSizeObservedAt > maxAgeMs) continue;
+      if (now3 - remote.networkSizeObservedAt > maxAgeMs) continue;
       if (remote.networkSizeEstimate > best.size || remote.networkSizeEstimate === best.size && remote.networkSizeObservedAt > best.observedAt) {
         best = {
           size: remote.networkSizeEstimate,
@@ -2209,7 +2330,7 @@ var _GossipProtocol = class _GossipProtocol {
     if (!message.setHash || typeof message.setHash !== "string") return;
     if (!Number.isFinite(message.size) || message.size < 1) return;
     try {
-      const now = Date.now();
+      const now3 = Date.now();
       const min = BigInt("0x" + message.minHex);
       const max = BigInt("0x" + message.maxHex);
       if (min > max) return;
@@ -2220,7 +2341,7 @@ var _GossipProtocol = class _GossipProtocol {
       const networkSizeEstimate = Number.isSafeInteger(message.networkSizeEstimate) ? Math.max(Math.floor(message.size), Math.floor(message.networkSizeEstimate ?? message.size)) : Math.floor(message.size);
       const requestedObservedAt = Number.isSafeInteger(message.networkSizeObservedAt) ? Math.floor(message.networkSizeObservedAt ?? message.timestamp) : Math.floor(message.timestamp);
       const clockSkewMs = this.mesh.getCecrMembershipConfig?.().clockSkewMs ?? 5e3;
-      const networkSizeObservedAt = requestedObservedAt > 0 && requestedObservedAt <= now + clockSkewMs ? requestedObservedAt : now;
+      const networkSizeObservedAt = requestedObservedAt > 0 && requestedObservedAt <= now3 + clockSkewMs ? requestedObservedAt : now3;
       this.cecrRemoteStates.set(fromPeerId, {
         configId,
         viewId,
@@ -2230,7 +2351,7 @@ var _GossipProtocol = class _GossipProtocol {
         size: Math.floor(message.size),
         networkSizeEstimate,
         networkSizeObservedAt,
-        updatedAtMs: now,
+        updatedAtMs: now3,
         matchingRounds
       });
       this.emit("cecrStateChanged", this.getCecrState());
@@ -2377,12 +2498,18 @@ var _GossipProtocol = class _GossipProtocol {
       originConfigId: this.cecrConfigId(),
       originViewId: this.canonicalSetHash(this.canonicalPeerSet())
     };
+    const identity = this.ownIdentity();
+    if (identity) {
+      message.fromKey = identity.publicKey;
+      message.sig = signAsPeer(_GossipProtocol.directText(message), identity.privateKey);
+    }
     this.markDirectSeen(message.id, message.timestamp);
     return this.routeDirect(message, null, options.connectedOnly === true) ? message.id : null;
   }
   routeDirect(message, fromPeerId, viaNeighbour = false) {
     const self = this.mesh.getClientId();
     if (message.to === self) {
+      if (!this.signatureHolds(message.from, _GossipProtocol.directText(message), message.sig, message.fromKey)) return true;
       const repairedMessage = this.reliableRepairMessage(message.data);
       if (repairedMessage) {
         const repairPath = this.extendRoutePath(
@@ -2520,12 +2647,12 @@ var _GossipProtocol = class _GossipProtocol {
   }
   /** Learned routes, for diagnostics: compact target id -> { via, hops, ageMs }. */
   getLearnedRoutes() {
-    const now = Date.now();
+    const now3 = Date.now();
     return Array.from(this.learnedRoutes.entries()).map(([target, route]) => ({
       target,
       via: route.via,
       hops: route.hops,
-      ageMs: now - route.at
+      ageMs: now3 - route.at
     }));
   }
   // A route ack goes one hop back up a broadcast's path, toward the
@@ -2564,13 +2691,13 @@ var _GossipProtocol = class _GossipProtocol {
   }
   handleIncomingRouteAck(message, fromPeerId) {
     if (!this.learnRoutes || !Array.isArray(message.reached)) return;
-    const now = Date.now();
+    const now3 = Date.now();
     const parent = this.routeAckParents.get(message.id);
     for (const item of message.reached.slice(0, ROUTE_ACK_MAX_PEERS)) {
       if (!Array.isArray(item) || typeof item[0] !== "string" || !/^[0-9a-f]{40}$/.test(item[0])) continue;
       const hops = Math.max(1, Math.floor(Number(item[1]) || 1));
-      this.learnCompactRoute(item[0], fromPeerId, hops, now);
-      if (parent && parent.parent !== fromPeerId && now - parent.at < this.learnedRouteMaxAgeMs && !parent.forwarded.has(item[0])) {
+      this.learnCompactRoute(item[0], fromPeerId, hops, now3);
+      if (parent && parent.parent !== fromPeerId && now3 - parent.at < this.learnedRouteMaxAgeMs && !parent.forwarded.has(item[0])) {
         parent.forwarded.add(item[0]);
         this.queueRouteAck(message.id, parent.parent, item[0], hops + 1);
       }
@@ -2664,20 +2791,20 @@ var _GossipProtocol = class _GossipProtocol {
       membershipEquivocations: this.mesh.getCecrMembershipEquivocations?.() ?? [],
       overlay,
       limitations: [
-        "membership, state, and routed frames are not cryptographically signed",
+        "gossip, routed direct frames and membership records are signed by the peer they name (peer-sign.ts); link-local frames (CECR state, delivery receipts, echoes, anti-entropy) are taken only from the neighbour on that link, unsigned",
         "viewId uses the legacy 64-bit membership digest",
         "incarnation persistence is not available for applications that reuse a peer identity across processes"
       ]
     };
   }
   getStats() {
-    const now = Date.now();
+    const now3 = Date.now();
     const messages = Array.from(this.messageLog.entries()).map(([id, info]) => ({
       id,
       timestamp: info.timestamp,
       sender: info.sender,
       hops: info.hops,
-      age: now - info.timestamp
+      age: now3 - info.timestamp
     }));
     return {
       totalMessagesTracked: this.messageLog.size,
@@ -2687,26 +2814,26 @@ var _GossipProtocol = class _GossipProtocol {
     };
   }
   cleanup(maxAgeMs = 10 * 6e4) {
-    const now = Date.now();
+    const now3 = Date.now();
     for (const [id, info] of this.messageLog.entries()) {
-      if (now - info.timestamp > maxAgeMs) {
+      if (now3 - info.timestamp > maxAgeMs) {
         this.messageLog.delete(id);
         this.dropRetained(id);
       }
     }
     for (const [id, timestamp] of this.seenDirectIds.entries()) {
-      if (now - timestamp > maxAgeMs) {
+      if (now3 - timestamp > maxAgeMs) {
         this.seenDirectIds.delete(id);
       }
     }
-    this.pruneRouteLearning(now);
+    this.pruneRouteLearning(now3);
   }
-  pruneRouteLearning(now = Date.now()) {
+  pruneRouteLearning(now3 = Date.now()) {
     for (const [id, parent] of this.routeAckParents) {
-      if (now - parent.at > this.learnedRouteMaxAgeMs) this.routeAckParents.delete(id);
+      if (now3 - parent.at > this.learnedRouteMaxAgeMs) this.routeAckParents.delete(id);
     }
     for (const [target, route] of this.learnedRoutes) {
-      if (now - route.at > this.learnedRouteMaxAgeMs) this.learnedRoutes.delete(target);
+      if (now3 - route.at > this.learnedRouteMaxAgeMs) this.learnedRoutes.delete(target);
     }
   }
   markDirectSeen(id, timestamp) {
@@ -2715,9 +2842,9 @@ var _GossipProtocol = class _GossipProtocol {
       this.pruneTracking();
     }
   }
-  pruneTracking(now = Date.now()) {
-    const minTimestamp = now - this.trackingRetentionMs;
-    this.pruneRouteLearning(now);
+  pruneTracking(now3 = Date.now()) {
+    const minTimestamp = now3 - this.trackingRetentionMs;
+    this.pruneRouteLearning(now3);
     for (const [id, info] of this.messageLog.entries()) {
       if (info.timestamp >= minTimestamp) {
         break;
@@ -2732,7 +2859,7 @@ var _GossipProtocol = class _GossipProtocol {
       this.dropRetained(oldest);
     }
     for (const [id, retained] of this.retainedMessages.entries()) {
-      if (retained.retainedAt < minTimestamp || now > this.initialSpreadDeadlineAt(retained.message)) this.dropRetained(id);
+      if (retained.retainedAt < minTimestamp || now3 > this.initialSpreadDeadlineAt(retained.message)) this.dropRetained(id);
     }
     while (this.retainedMessages.size > this.maxTrackedMessages) {
       const oldest = this.retainedMessages.keys().next().value;
@@ -2752,13 +2879,13 @@ var _GossipProtocol = class _GossipProtocol {
     }
     for (const [id, state] of this.deliveryStates.entries()) {
       const terminalAt = state.completedAt ?? (state.timedOut ? state.deadlineAt : null);
-      const expired = terminalAt != null ? now - terminalAt > this.trackingRetentionMs : now - state.createdAt > this.trackingRetentionMs;
+      const expired = terminalAt != null ? now3 - terminalAt > this.trackingRetentionMs : now3 - state.createdAt > this.trackingRetentionMs;
       if (!expired) continue;
       this.deliveryStates.delete(id);
       this.dirtyDeliveryReceiptIds.delete(id);
     }
     for (const [id, state] of this.aggregateStates.entries()) {
-      if (now - Math.max(state.updatedAt, state.deadlineAt) <= this.trackingRetentionMs) continue;
+      if (now3 - Math.max(state.updatedAt, state.deadlineAt) <= this.trackingRetentionMs) continue;
       this.aggregateStates.delete(id);
     }
   }
@@ -2906,8 +3033,8 @@ var OWN_WEIGHT = 3;
 var JOIN_EMA = 0.3;
 var MAX_BOOK_ENTRIES = 256;
 var NODE_ID_RE = /^[0-9a-f]{64}$/;
-function hexBytes(hex) {
-  return Uint8Array.from({ length: hex.length / 2 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+function hexBytes(hex2) {
+  return Uint8Array.from({ length: hex2.length / 2 }, (_, i) => Number.parseInt(hex2.slice(i * 2, i * 2 + 2), 16));
 }
 async function sha256Bytes(text) {
   return new Uint8Array(await subtle().digest("SHA-256", new TextEncoder().encode(text)));
@@ -3001,11 +3128,11 @@ function dedupeRelays(relays) {
 var RELAY_SCORE_STORAGE_KEY = "peerpigeon:relay-scores:v1";
 var MAX_SHARED_SOURCES = 16;
 var PERSISTED_SHARED_SOURCES = 4;
-function freshMeasurement(m, now) {
+function freshMeasurement(m, now3) {
   const value = m;
   if (!value || typeof value !== "object") return null;
   const at = Number(value.at);
-  if (!Number.isFinite(at) || now - at > SCORE_MAX_AGE_MS || at > now + 6e4) return null;
+  if (!Number.isFinite(at) || now3 - at > SCORE_MAX_AGE_MS || at > now3 + 6e4) return null;
   const attempts = Math.max(0, Math.min(1e6, Number(value.attempts) || 0));
   const failures = Math.max(0, Math.min(attempts, Number(value.failures) || 0));
   const joinMs = value.joinMs === null || value.joinMs === void 0 ? null : Number(value.joinMs);
@@ -3066,10 +3193,10 @@ var RelayScoreBook = class _RelayScoreBook {
   /** Merge scores another peer shared. Only its own measurements, one set per source. */
   mergeShared(sourcePeerId, scores) {
     if (!sourcePeerId || !Array.isArray(scores)) return;
-    const now = this.now();
+    const now3 = this.now();
     for (const score of scores.slice(0, 32)) {
       if (!NODE_ID_RE.test(String(score?.nodeId || ""))) continue;
-      const m = freshMeasurement(score, now);
+      const m = freshMeasurement(score, now3);
       if (!m) continue;
       const entry = this.entry(score.nodeId);
       entry.shared.set(sourcePeerId, m);
@@ -3085,12 +3212,12 @@ var RelayScoreBook = class _RelayScoreBook {
   measurement(nodeId) {
     const entry = this.entries.get(nodeId);
     if (!entry) return null;
-    const now = this.now();
+    const now3 = this.now();
     const parts = [];
-    const own = entry.own && freshMeasurement(entry.own, now);
+    const own = entry.own && freshMeasurement(entry.own, now3);
     if (own) parts.push({ m: own, weight: OWN_WEIGHT });
     for (const shared of entry.shared.values()) {
-      const m = freshMeasurement(shared, now);
+      const m = freshMeasurement(shared, now3);
       if (m) parts.push({ m, weight: 1 });
     }
     if (parts.length === 0) return null;
@@ -3100,7 +3227,7 @@ var RelayScoreBook = class _RelayScoreBook {
     let joinWeight = 0;
     let at = 0;
     for (const { m, weight } of parts) {
-      const fade = failureFade(now - m.at);
+      const fade = failureFade(now3 - m.at);
       attempts += m.attempts * weight;
       failures += m.failures * weight * fade;
       if (m.joinMs !== null) {
@@ -3113,10 +3240,10 @@ var RelayScoreBook = class _RelayScoreBook {
   }
   /** This peer's own measurements, to share with others. */
   ownScores(limit = 8) {
-    const now = this.now();
+    const now3 = this.now();
     const out = [];
     for (const [nodeId, entry] of this.entries) {
-      const own = entry.own && freshMeasurement(entry.own, now);
+      const own = entry.own && freshMeasurement(entry.own, now3);
       if (own) out.push({ nodeId, ...own });
     }
     return out.sort((a, b) => b.at - a.at).slice(0, limit);
@@ -3125,16 +3252,16 @@ var RelayScoreBook = class _RelayScoreBook {
     if (!this.storage) return;
     try {
       const raw = JSON.parse(this.storage.getItem(RELAY_SCORE_STORAGE_KEY) || "{}");
-      const now = this.now();
+      const now3 = this.now();
       for (const [nodeId, own] of Object.entries(raw?.own ?? {})) {
         if (!NODE_ID_RE.test(nodeId)) continue;
-        const m = freshMeasurement(own, now);
+        const m = freshMeasurement(own, now3);
         if (m) this.entry(nodeId).own = m;
       }
       for (const [nodeId, sources] of Object.entries(raw?.shared ?? {})) {
         if (!NODE_ID_RE.test(nodeId) || !sources || typeof sources !== "object") continue;
         for (const [source, shared] of Object.entries(sources).slice(0, PERSISTED_SHARED_SOURCES)) {
-          const m = freshMeasurement(shared, now);
+          const m = freshMeasurement(shared, now3);
           if (m) this.entry(nodeId).shared.set(source, m);
         }
       }
@@ -3205,17 +3332,17 @@ var RoomStats = class {
    * One minute's look at a room: who is in it (people: a visitor id each, the same person once however
    * many tabs), and how many peers with a role (bots and the like).
    */
-  async sample(room, people, roles, now = Date.now()) {
+  async sample(room, people, roles, now3 = Date.now()) {
     const l = await this.open(room);
     const h = l.history;
-    const at = Math.floor(now / MINUTE_MS) * MINUTE_MS;
+    const at = Math.floor(now3 / MINUTE_MS) * MINUTE_MS;
     const unique = [...new Set(people)];
     const sample = { at, people: unique.length, roles };
     if (h.minutes.length && h.minutes[h.minutes.length - 1].at === at) h.minutes[h.minutes.length - 1] = sample;
     else h.minutes.push(sample);
-    while (h.minutes.length && h.minutes[0].at < now - KEEP_MINUTES_MS) h.minutes.shift();
-    const hourAt = Math.floor(now / HOUR_MS) * HOUR_MS;
-    const dayAt = Math.floor(now / DAY_MS) * DAY_MS;
+    while (h.minutes.length && h.minutes[0].at < now3 - KEEP_MINUTES_MS) h.minutes.shift();
+    const hourAt = Math.floor(now3 / HOUR_MS) * HOUR_MS;
+    const dayAt = Math.floor(now3 / DAY_MS) * DAY_MS;
     let rolled = false;
     if (l.hourAt !== hourAt) {
       l.hourAt = hourAt;
@@ -3232,9 +3359,9 @@ var RoomStats = class {
     }
     this.summarize(h.hours, hourAt, h.minutes.filter((m) => m.at >= hourAt && m.at < hourAt + HOUR_MS), l.hourSeen.size);
     this.summarize(h.days, dayAt, h.minutes.filter((m) => m.at >= dayAt && m.at < dayAt + DAY_MS), l.daySeen.size, h.hours.filter((x) => x.at >= dayAt && x.at < dayAt + DAY_MS));
-    for (const list of [h.hours, h.days]) while (list.length && list[0].at < now - KEEP_SUMMARIES_MS) list.shift();
-    if (rolled || now - l.savedAt >= SAVE_EVERY_MS) {
-      l.savedAt = now;
+    for (const list of [h.hours, h.days]) while (list.length && list[0].at < now3 - KEEP_SUMMARIES_MS) list.shift();
+    if (rolled || now3 - l.savedAt >= SAVE_EVERY_MS) {
+      l.savedAt = now3;
       await this.store.save(room, h).catch(() => {
       });
     }
@@ -3286,10 +3413,10 @@ var RoomStats = class {
    * The room's newest point in each step a reader can be showing (a minute, 5 minutes, an hour, a day),
    * as read() gives them: sent to a page that follows the room, after each sample, so it needs no asking.
    */
-  async current(room, now = Date.now()) {
+  async current(room, now3 = Date.now()) {
     const h = (await this.open(room)).history;
     const last = h.minutes[h.minutes.length - 1] ?? null;
-    const fiveAt = Math.floor(now / (5 * MINUTE_MS)) * 5 * MINUTE_MS;
+    const fiveAt = Math.floor(now3 / (5 * MINUTE_MS)) * 5 * MINUTE_MS;
     const five = h.minutes.filter((m) => m.at >= fiveAt);
     const round = (n) => Math.round(n * 10) / 10;
     const hour = h.hours[h.hours.length - 1] ?? null;
@@ -3315,7 +3442,13 @@ var STORAGE_SERVER_ROOM = "servers";
 var STORAGE_SERVER_ROLE = "storage";
 var STORAGE_REPLICAS = 3;
 var REQUEST_TIMEOUT_MS = 4e3;
-var BLOB_TIMEOUT_MS = 2e4;
+var BLOB_GET_MS = 5e3;
+var BLOB_PUT_MS = 8e3;
+var BLOB_TRIES = 2;
+var PUT_GRACE_MS = 1500;
+var SWARM_PEERS = 6;
+var SWARM_ASK_MS = 3e3;
+var BLOB_SWARM_TYPE = "pp-blob-swarm";
 var BYTES_WAIT_MS = 1500;
 var BATCH_RECORDS = 64;
 var BATCH_BYTES = 96 * 1024;
@@ -3333,7 +3466,7 @@ async function ownerSigned(rec) {
   }
 }
 var MAX_BLOB_BYTES = 160 * 1024;
-var hexBytes2 = (hex) => Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16));
+var hexBytes2 = (hex2) => Uint8Array.from(hex2.match(/../g), (h) => parseInt(h, 16));
 async function sha256Bytes2(bytes) {
   const digest = await subtle().digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -3396,6 +3529,9 @@ function isMsg(data) {
 function validId(v, len = 64) {
   return typeof v === "string" && v.length === len && /^[0-9a-f]+$/.test(v);
 }
+function validSlots(v, max = CLEAR_MAX_SLOTS) {
+  return Array.isArray(v) && v.length > 0 && v.length <= max && v.every((s) => validId(s));
+}
 function validRecord(rec) {
   const r = rec;
   return !!r && validRoom(r.room) && validId(r.slot) && validId(r.tag, 16) && Number.isFinite(r.at) && r.blob !== void 0;
@@ -3445,6 +3581,142 @@ var noBytesTo = /* @__PURE__ */ new WeakMap();
 var NO_BYTES_MS = 3e4;
 var reqCounter = 0;
 var newReq = () => `${Date.now().toString(36)}-${(reqCounter++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+function race(tasks, stop) {
+  return new Promise((resolve) => {
+    if (!tasks.length) {
+      resolve(null);
+      return;
+    }
+    let open = tasks.length, settled = false;
+    for (const task of tasks) {
+      void task().catch(() => null).then((v) => {
+        if (settled) return;
+        if (v !== null && v !== void 0) {
+          settled = true;
+          stop.done = true;
+          resolve(v);
+          return;
+        }
+        if (--open === 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
+    }
+  });
+}
+var MemoryBlobCache = class {
+  constructor(maxBytes = 48 * 1024 * 1024) {
+    this.maxBytes = maxBytes;
+    this.map = /* @__PURE__ */ new Map();
+    this.bytes = 0;
+  }
+  async get(address) {
+    const v = this.map.get(address);
+    if (!v) return null;
+    this.map.delete(address);
+    this.map.set(address, v);
+    return v;
+  }
+  async put(address, sealed) {
+    if (this.map.has(address)) return;
+    this.map.set(address, sealed);
+    this.bytes += sealed.length;
+    for (const [k, v] of this.map) {
+      if (this.bytes <= this.maxBytes) break;
+      this.map.delete(k);
+      this.bytes -= v.length;
+    }
+  }
+};
+var IndexedDbBlobCache = class {
+  constructor(dbName = "peerpigeon-blobs-v1", maxBlobs = 1024) {
+    this.dbName = dbName;
+    this.maxBlobs = maxBlobs;
+    this.db = null;
+    this.memory = new MemoryBlobCache(16 * 1024 * 1024);
+    this.puts = 0;
+  }
+  open() {
+    return this.db ?? (this.db = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(this.dbName, 1);
+        req.onupgradeneeded = () => {
+          const store = req.result.createObjectStore("b");
+          store.createIndex("at", "at");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    }));
+  }
+  async get(address) {
+    const hit = await this.memory.get(address);
+    if (hit) return hit;
+    const db = await this.open();
+    if (!db) return null;
+    const v = await new Promise((resolve) => {
+      try {
+        const r = db.transaction("b", "readonly").objectStore("b").get(address);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => resolve(void 0);
+      } catch {
+        resolve(void 0);
+      }
+    });
+    const sealed = v?.s instanceof Uint8Array ? v.s : v?.s instanceof ArrayBuffer ? new Uint8Array(v.s) : null;
+    if (sealed) await this.memory.put(address, sealed);
+    return sealed;
+  }
+  async put(address, sealed) {
+    await this.memory.put(address, sealed);
+    const db = await this.open();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        tx.objectStore("b").put({ s: sealed.slice(), at: Date.now() }, address);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+    if (++this.puts % 32 === 0) await this.trim(db);
+  }
+  /** The oldest go once there are more than maxBlobs. */
+  trim(db) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("b", "readwrite");
+        const store = tx.objectStore("b");
+        const count = store.count();
+        count.onsuccess = () => {
+          let extra = count.result - this.maxBlobs;
+          if (extra <= 0) return;
+          const cursor = store.index("at").openKeyCursor();
+          cursor.onsuccess = () => {
+            const c = cursor.result;
+            if (!c || extra-- <= 0) return;
+            store.delete(c.primaryKey);
+            c.continue();
+          };
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+};
+function defaultBlobCache() {
+  return typeof indexedDB !== "undefined" ? new IndexedDbBlobCache() : new MemoryBlobCache();
+}
 var StorageServerLink = class {
   constructor(node) {
     this.node = node;
@@ -3470,6 +3742,12 @@ var StorageServerLink = class {
     this.refreshAgain = false;
     /** Servers that answered this page's recent blob reads, newest first. */
     this.blobHolders = [];
+    /** Blob asks in a row that a linked server did not answer at all, by server. */
+    this.silent = /* @__PURE__ */ new Map();
+    // ---------- the swarm: pages that have had a blob give it to their neighbours
+    this.swarmHost = null;
+    /** Where this page keeps the blobs it has had (sealed, as the servers keep them). */
+    this.cache = defaultBlobCache();
     node.on("message", (m) => {
       if (m.kind === "direct" && m.fromPeerId) this.onMessage(m.fromPeerId, m.data);
     });
@@ -3562,11 +3840,11 @@ var StorageServerLink = class {
         wanted.add(id);
         if (!linked.has(id)) this.node.connectToPeer(id);
       }
-      const now = closest.filter((id) => linked.has(id));
-      const fresh = now.filter((id) => !before.includes(id));
-      this.rooms.set(room, now);
+      const now3 = closest.filter((id) => linked.has(id));
+      const fresh = now3.filter((id) => !before.includes(id));
+      this.rooms.set(room, now3);
       for (const id of fresh) this.send(id, { pp: PP, t: "watch", room, ...this.visitors.has(room) ? { v: this.visitors.get(room) } : {}, ...this.role ? { r: this.role } : {} });
-      if (fresh.length || now.length !== before.length) this.emit({ type: "servers", room, servers: now });
+      if (fresh.length || now3.length !== before.length) this.emit({ type: "servers", room, servers: now3 });
     }
   }
   emit(event) {
@@ -3604,7 +3882,7 @@ var StorageServerLink = class {
     });
   }
   failPending(peerId) {
-    for (const [req, p] of this.pending) if (p.from === peerId) {
+    for (const [req, p] of this.pending) if (p.from === peerId || p.from === `swarm:${peerId}`) {
       clearTimeout(p.timer);
       this.pending.delete(req);
       this.listings.delete(req);
@@ -3638,6 +3916,12 @@ var StorageServerLink = class {
       if (validRecord(data.rec)) this.emit({ type: "changed", rec: data.rec });
       return;
     }
+    if (data.t === "cleared") {
+      if (validRoom(data.room) && validSlots(data.slots) && typeof data.at === "number" && typeof data.sig === "string" && typeof data.by === "string") {
+        this.emit({ type: "cleared", server: from, room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: data.by, ...data.erase ? { erase: true } : {} });
+      }
+      return;
+    }
     if (data.t === "listed") {
       const got = this.listings.get(data.req) ?? [];
       got.push(...Array.isArray(data.recs) ? data.recs.filter(validRecord) : []);
@@ -3654,7 +3938,7 @@ var StorageServerLink = class {
       }
       return;
     }
-    if (data.t === "ack" || data.t === "got" || data.t === "back" || data.t === "bgot" || data.t === "statsr" || data.t === "revoked" || data.t === "roomstatsr" || data.t === "roomfollowed" || data.t === "statsfollowed") {
+    if (data.t === "ack" || data.t === "got" || data.t === "back" || data.t === "bgot" || data.t === "statsr" || data.t === "revoked" || data.t === "clearr" || data.t === "roomstatsr" || data.t === "roomfollowed" || data.t === "statsfollowed") {
       if ("bytes" in data && data.bytes instanceof Uint8Array) this.readsBytes.add(from);
       const p = this.pending.get(data.req);
       if (p && p.from === from) {
@@ -3780,6 +4064,56 @@ var StorageServerLink = class {
     const answer = await this.ask(serverId, { pp: PP, t: "revoke", req: newReq(), member, at, sig, ...restore ? { restore: true } : {} });
     return answer?.t === "revoked" && answer.ok === true;
   }
+  /** Links to a server if it is not linked yet, waiting up to `waitMs`; whether it is linked. */
+  async linkTo(serverId, waitMs) {
+    if (this.node.getConnectedPeers().includes(serverId)) return true;
+    this.node.connectToPeer(serverId);
+    const until = Date.now() + waitMs;
+    while (!this.node.getConnectedPeers().includes(serverId) && Date.now() < until && !this.closed) await new Promise((r) => setTimeout(r, 100));
+    return this.node.getConnectedPeers().includes(serverId);
+  }
+  /** Every record one server holds for a room (links to it first if needed); null if it cannot be reached. */
+  async listAt(serverId, room, waitMs = 6e3) {
+    if (!validRoom(room) || !await this.linkTo(serverId, waitMs)) return null;
+    const req = newReq();
+    this.listings.set(req, []);
+    const answer = await this.ask(serverId, { pp: PP, t: "list", req, room });
+    return answer?.t === "listed" ? answer.recs.filter((r) => r.room === room) : null;
+  }
+  /**
+   * The owner clears records (by slot) of a room off one of its servers; `sign` signs as the owner. The
+   * server moves them aside and takes no copy of them as old or older again, and tells the peers watching
+   * the room. Resolves with how many it moved, or null if it refused or could not be reached.
+   */
+  /**
+   * Clears records off one server, signed by `sign`: as its owner (the default), or as an owned room's owner
+   * (options.by, their key). options.erase: the server deletes them outright instead of setting them aside.
+   */
+  async clearAt(serverId, room, slots, sign, waitMs = 6e3, options = {}) {
+    const all = [...new Set(slots)];
+    if (!validRoom(room) || !validSlots(all, Infinity) || !await this.linkTo(serverId, waitMs)) return null;
+    let moved = 0;
+    for (let i = 0; i < all.length; i += CLEAR_MAX_SLOTS) {
+      const part = all.slice(i, i + CLEAR_MAX_SLOTS);
+      const at = Date.now();
+      const sig = await sign(clearText(serverId, room, part, at, !!options.erase)).catch(() => null);
+      if (!sig) return null;
+      const answer = await this.ask(serverId, {
+        pp: PP,
+        t: "clear",
+        req: newReq(),
+        room,
+        slots: part,
+        at,
+        sig,
+        ...options.erase ? { erase: true } : {},
+        ...options.by ? { by: options.by } : {}
+      });
+      if (answer?.t !== "clearr" || !answer.ok) return null;
+      moved += answer.moved ?? 0;
+    }
+    return moved;
+  }
   /** Writes a record to the room's servers; resolves with how many took it. */
   async put(rec, write) {
     const servers = this.serversFor(rec.room);
@@ -3806,17 +4140,69 @@ var StorageServerLink = class {
   async hasServers() {
     return (await this.knownServers()).length > 0;
   }
-  /** Keeps content on the servers closest to it; resolves with how many took it. */
-  async putBlob(bytes) {
+  /**
+   * Keeps content on the servers closest to it; resolves with how many took it. It resolves once one has
+   * taken it and the others have had a moment more (the servers pass it on among themselves), not after
+   * the slowest: a server whose answer was lost held each piece of a picture up to 20 s.
+   */
+  async putBlob(bytes, options = {}) {
     if (bytes.length > MAX_BLOB_BYTES) throw new Error(`a blob is at most ${MAX_BLOB_BYTES} bytes`);
     const { address, sealed } = await sealBlob(bytes);
-    let d = null;
-    const acks = await Promise.all((await this.serversForBlob(address)).map((id) => {
+    void this.cache.put(address, sealed).catch(() => {
+    });
+    const servers = await this.serversForBlob(address);
+    if (!servers.length) return 0;
+    return new Promise((resolve) => {
+      let took = 0, open = servers.length, done = false;
+      let grace = null;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          if (grace) clearTimeout(grace);
+          resolve(took);
+        }
+      };
+      for (const id of servers) {
+        void this.putOn(id, address, sealed, options.lease === true).then((ok) => {
+          if (ok) {
+            took++;
+            grace ?? (grace = setTimeout(finish, PUT_GRACE_MS));
+          }
+          if (--open === 0) finish();
+        });
+      }
+    });
+  }
+  /**
+   * Room pages-store pages still in use (by their content hash, as getBlob takes them): each of their servers
+   * starts their time again. Pages put without a lease aren't affected.
+   */
+  async renewBlobs(hashes) {
+    const byServer = /* @__PURE__ */ new Map();
+    for (const h of hashes) {
+      if (!validId(h)) continue;
+      const address = await blobAddress(h);
+      for (const id of await this.serversForBlob(address, 0)) {
+        let l = byServer.get(id);
+        if (!l) byServer.set(id, l = []);
+        l.push(address);
+      }
+    }
+    for (const [id, addrs] of byServer) for (let i = 0; i < addrs.length; i += 2e3) this.send(id, { pp: PP, t: "renew", addrs: addrs.slice(i, i + 2e3) });
+  }
+  /** One server takes a blob: asked again when its answer does not come (a frame lost on the way). */
+  async putOn(id, address, sealed, lease = false) {
+    for (let attempt = 0; attempt < BLOB_TRIES && !this.closed; attempt++) {
+      if (!this.node.getConnectedPeers().includes(id)) return false;
       const req = newReq();
-      if (this.readsBytes.has(id)) return this.ask(id, { pp: PP, t: "bput", req, addr: address }, BLOB_TIMEOUT_MS, sealed);
-      return this.ask(id, { pp: PP, t: "bput", req, addr: address, d: d ?? (d = toB64(sealed)) }, BLOB_TIMEOUT_MS);
-    }));
-    return acks.filter((a) => a?.t === "back" && a.ok).length;
+      const a = this.readsBytes.has(id) ? await this.ask(id, { pp: PP, t: "bput", req, addr: address, ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS, sealed) : await this.ask(id, { pp: PP, t: "bput", req, addr: address, d: toB64(sealed), ...lease ? { lease: 1 } : {} }, BLOB_PUT_MS);
+      if (a) {
+        this.answered(id);
+        return a.t === "back" && a.ok;
+      }
+    }
+    this.unanswered(id);
+    return false;
   }
   heldBy(id) {
     const at = this.blobHolders.indexOf(id);
@@ -3826,58 +4212,151 @@ var StorageServerLink = class {
       this.blobHolders.length = Math.min(this.blobHolders.length, 4);
     }
   }
-  /** Content by its SHA-256 from the servers, checked; null if none has it. */
+  answered(id) {
+    this.silent.delete(id);
+  }
+  /**
+   * A linked server that answers no blob ask, twice over, has a link that only looks alive (after a
+   * computer slept, say): it is dropped, so the link is made again (refresh) instead of every piece
+   * waiting it out.
+   */
+  unanswered(id) {
+    const n = (this.silent.get(id) ?? 0) + 1;
+    this.silent.set(id, n);
+    if (n < 2 || !this.node.getConnectedPeers().includes(id)) return;
+    this.silent.delete(id);
+    try {
+      this.node.mesh?.disconnectFromPeer?.(id, "storage_unanswered");
+    } catch {
+    }
+  }
+  /** A blob from one server (linking to it first, a while at most); the sealed bytes, or null. */
+  async blobFrom(id, address, stop) {
+    const linked = () => this.node.getConnectedPeers().includes(id);
+    if (!linked()) {
+      this.node.connectToPeer(id);
+      for (const until = Date.now() + 6e3; !linked() && Date.now() < until && !stop.done; ) await new Promise((r) => setTimeout(r, 100));
+    }
+    for (let attempt = 0; attempt < BLOB_TRIES && !stop.done && linked(); attempt++) {
+      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_GET_MS);
+      if (!a) continue;
+      this.answered(id);
+      return a.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
+    }
+    if (!stop.done && linked()) this.unanswered(id);
+    return null;
+  }
+  /**
+   * Content by its SHA-256, checked; null if nobody has it. From this page's own copy first, else asked
+   * of the neighbours (pages that have had it: see swarm) and of the servers at once, the first that has
+   * it wins. Then kept here, for this page and for neighbours that ask.
+   */
   async getBlob(hash) {
     const address = await blobAddress(hash);
-    for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until; ) {
-      await new Promise((r) => setTimeout(r, 200));
+    const kept = await this.cache.get(address).catch(() => null);
+    if (kept) {
+      const bytes = await openBlob(hash, kept);
+      if (bytes) return bytes;
     }
-    const asked = /* @__PURE__ */ new Set();
-    const tryOn = async (id) => {
-      asked.add(id);
-      const a = await this.ask(id, { pp: PP, t: "bget", req: newReq(), addr: address, bin: 1 }, BLOB_TIMEOUT_MS);
-      const sealed = a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null;
-      return sealed ? await openBlob(hash, sealed) : null;
+    const stop = { done: false };
+    const open = (from) => async (sealed) => {
+      const bytes = sealed ? await openBlob(hash, sealed) : null;
+      if (bytes) {
+        if (from) this.heldBy(from);
+        void this.cache.put(address, sealed).catch(() => {
+        });
+      }
+      return bytes;
     };
-    const linkedNow = () => new Set(this.node.getConnectedPeers());
-    for (const id of [...this.blobHolders].filter((id2) => linkedNow().has(id2))) {
-      const bytes = await tryOn(id);
-      if (bytes) {
-        this.heldBy(id);
-        return bytes;
+    const fromPeers = this.swarmPeers().map((peer) => () => this.askPeer(peer, address).then(open(null)));
+    const fromServers = async () => {
+      for (const until = Date.now() + 4e3; !(await this.knownServers()).length && Date.now() < until && !stop.done; ) {
+        await new Promise((r) => setTimeout(r, 200));
       }
+      const linkedNow = new Set(this.node.getConnectedPeers());
+      const known = await this.knownServers();
+      const first = [.../* @__PURE__ */ new Set([...this.blobHolders.filter((id) => linkedNow.has(id)), ...closestIds(address, known, this.hashed)])];
+      const found = await race(first.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+      if (found || stop.done) return found;
+      const rest = (await this.knownServers()).filter((id) => !first.includes(id));
+      return race(rest.map((id) => () => this.blobFrom(id, address, stop).then(open(id))), stop);
+    };
+    return race([...fromPeers, fromServers], stop);
+  }
+  /**
+   * Share blobs with the neighbours on the app's own mesh (`host`: the app's node): this page answers
+   * their asks for blobs it has had, and asks them as it asks the servers. A blob is sealed by its hash
+   * and checked against it on arrival, so a neighbour can neither read one it was not given the hash of
+   * nor pass off anything else.
+   */
+  swarm(host) {
+    this.swarmHost = host;
+    host.onMessage((from, data) => void this.onSwarm(from, data));
+    host.onPeerGone((peerId) => this.failPending(peerId));
+  }
+  /** The neighbours to ask, a few at most. */
+  swarmPeers() {
+    return (this.swarmHost?.getConnectedPeers() ?? []).slice(0, SWARM_PEERS);
+  }
+  askPeer(peer, address) {
+    const host = this.swarmHost;
+    if (!host) return Promise.resolve(null);
+    const req = newReq();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(req);
+        resolve(null);
+      }, SWARM_ASK_MS);
+      this.pending.set(req, { resolve, timer, from: `swarm:${peer}` });
+      if (!host.sendDirect(peer, { __ppType: BLOB_SWARM_TYPE, t: "sget", req, addr: address, bin: 1 })) {
+        clearTimeout(timer);
+        this.pending.delete(req);
+        resolve(null);
+      }
+    }).then((a) => a?.t !== "bgot" ? null : a.bytes instanceof Uint8Array ? a.bytes : typeof a.d === "string" ? fromB64(a.d) : null);
+  }
+  async onSwarm(from, data) {
+    const host = this.swarmHost;
+    if (!host || typeof data.req !== "string" || data.req.length > 64) return;
+    if (data.t === "sget") {
+      if (!validId(data.addr) || !host.getConnectedPeers().includes(from)) return;
+      const sealed = await this.cache.get(data.addr).catch(() => null);
+      const meta = { __ppType: BLOB_SWARM_TYPE, t: "shave", req: data.req };
+      if (sealed && data.bin && await sendBytesSoon(host, from, meta, sealed)) return;
+      try {
+        host.sendDirect(from, { ...meta, d: sealed ? toB64(sealed) : null });
+      } catch {
+      }
+      return;
     }
-    for (const id of await this.serversForBlob(address)) {
-      if (asked.has(id)) continue;
-      const bytes = await tryOn(id);
-      if (bytes) {
-        this.heldBy(id);
-        return bytes;
-      }
+    if (data.t === "shave") {
+      const p = this.pending.get(data.req);
+      if (!p || p.from !== `swarm:${from}`) return;
+      clearTimeout(p.timer);
+      this.pending.delete(data.req);
+      p.resolve({ pp: PP, t: "bgot", req: data.req, ...data.bytes instanceof Uint8Array ? { bytes: data.bytes } : { d: typeof data.d === "string" ? data.d : null } });
     }
-    const rest = (await this.knownServers()).filter((id) => !asked.has(id));
-    if (!rest.length) return null;
-    for (const id of rest) if (!linkedNow().has(id)) this.node.connectToPeer(id);
-    return await new Promise((resolve) => {
-      let open = rest.length, done = false;
-      const finish = (bytes) => {
-        if (!done && (bytes || --open === 0)) {
-          done = true;
-          resolve(bytes);
-        }
-      };
-      for (const id of rest) {
-        void (async () => {
-          for (const until = Date.now() + 6e3; !linkedNow().has(id) && Date.now() < until && !done; ) {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-          if (done || !linkedNow().has(id)) return finish(null);
-          const bytes = await tryOn(id).catch(() => null);
-          if (bytes) this.heldBy(id);
-          finish(bytes);
-        })();
-      }
+  }
+  /**
+   * What the room's servers took after the times given (by server: their own clocks, as an earlier answer
+   * gave them), of one space (`tag`), the newest copy of each; and each server's time now. A server not in
+   * `since`, or one from before `since` existed, answers with everything it holds.
+   */
+  async listSince(room, tag, since) {
+    const ids = this.serversFor(room);
+    const answers = await Promise.all(ids.map((id) => {
+      const req = newReq();
+      this.listings.set(req, []);
+      return this.ask(id, { pp: PP, t: "list", req, room, ...tag ? { tag } : {}, ...typeof since[id] === "number" ? { since: since[id] } : {} });
+    }));
+    const best = /* @__PURE__ */ new Map();
+    const now3 = {};
+    answers.forEach((a, i) => {
+      if (a?.t !== "listed") return;
+      if (typeof a.now === "number") now3[ids[i]] = a.now;
+      for (const r of a.recs) if (r.room === room && (!tag || r.tag === tag) && (best.get(r.slot)?.at ?? -1) < r.at) best.set(r.slot, r);
     });
+    return { recs: [...best.values()], now: now3 };
   }
   /** Every record the room's servers hold (of one space, with `tag`), the newest copy of each. */
   async list(room, tag) {
@@ -3898,6 +4377,8 @@ var MemoryServerRecordStore = class {
   constructor() {
     this.byRoom = /* @__PURE__ */ new Map();
     this.blobMap = /* @__PURE__ */ new Map();
+    this.leases = /* @__PURE__ */ new Map();
+    this.clearedMap = /* @__PURE__ */ new Map();
   }
   async get(room, slot) {
     return this.byRoom.get(room)?.get(slot) ?? null;
@@ -3927,12 +4408,44 @@ var MemoryServerRecordStore = class {
     for (const b of this.blobMap.values()) bytes += b.length;
     return { count: this.blobMap.size, bytes };
   }
+  async leaseBlob(address, at) {
+    this.leases.set(address, at);
+  }
+  async keepBlob(address) {
+    this.leases.delete(address);
+  }
+  async blobLease(address) {
+    return this.blobMap.has(address) ? this.leases.get(address) ?? null : null;
+  }
+  async dropExpiredBlobs(before) {
+    const out = [];
+    for (const [a, at] of this.leases) if (at < before) {
+      this.leases.delete(a);
+      this.blobMap.delete(a);
+      out.push(a);
+    }
+    return out;
+  }
+  async remove(room, slots, at, _options) {
+    let moved = 0;
+    for (const slot of slots) {
+      if (this.byRoom.get(room)?.delete(slot)) moved++;
+      this.clearedMap.set(`${room}:${slot}`, Math.max(at, this.clearedMap.get(`${room}:${slot}`) ?? 0));
+    }
+    if (this.byRoom.get(room)?.size === 0) this.byRoom.delete(room);
+    return moved;
+  }
+  async clearedAt(room, slot) {
+    return this.clearedMap.get(`${room}:${slot}`) ?? 0;
+  }
 };
 var visitorOf = (room, key) => sha256Hex(`peerpigeon:visitor:v1:${room}:${key}`);
 var statsText = (serverId, at) => `pp-ss-stats-v1:${serverId}:${at}`;
 var STATS_SKEW_MS = 5 * 6e4;
 var grantText = (owner, member, until) => JSON.stringify(["pp-console-grant", 1, owner, member, until]);
 var revokeText = (serverId, member, at, restore) => JSON.stringify(["pp-ss-revoke", 1, serverId, member, at, restore]);
+var CLEAR_MAX_SLOTS = 200;
+var clearText = (serverId, room, slots, at, erase = false) => erase ? JSON.stringify(["pp-ss-clear", 2, serverId, room, [...slots].sort(), at, "erase"]) : JSON.stringify(["pp-ss-clear", 1, serverId, room, [...slots].sort(), at]);
 var StorageServer = class {
   constructor(node, store = new MemoryServerRecordStore(), options = {}) {
     this.node = node;
@@ -3956,6 +4469,7 @@ var StorageServer = class {
     /** For each room: the peers following its history, and whose pass each came with (null: the owner's). */
     this.followers = /* @__PURE__ */ new Map();
     this.sampler = null;
+    this.sweeper = null;
     this.rebalancing = null;
     this.rebalanceAgain = false;
     const kept = /* @__PURE__ */ new Set();
@@ -3987,6 +4501,17 @@ var StorageServer = class {
     this.timer.unref?.();
     this.sampler = setInterval(() => void this.sampleRooms(), MINUTE_MS);
     this.sampler.unref?.();
+    this.sweeper = setInterval(() => void this.dropOldPages(), 60 * MINUTE_MS);
+    this.sweeper.unref?.();
+  }
+  /** Room pages-store pages nobody renewed for pageDays: dropped. Resolves with how many. */
+  async dropOldPages(now3 = Date.now()) {
+    if (!this.store.dropExpiredBlobs) return 0;
+    const days = Number(this.options.pageDays ?? 7);
+    if (!(days > 0)) return 0;
+    const gone = await this.store.dropExpiredBlobs(now3 - days * 24 * 60 * MINUTE_MS).catch(() => []);
+    for (const a of gone) this.placedBlobs.delete(a);
+    return gone.length;
   }
   /** The server's numbers to those following them, when they changed. */
   async sendStats() {
@@ -4004,15 +4529,15 @@ var StorageServer = class {
     for (const peer of this.statsFollowers.keys()) if (linked.has(peer)) this.send(peer, { pp: PP, t: "statsnow", stats });
   }
   /** Once a minute: how many are in each room watched here (people, and peers with a role). */
-  async sampleRooms(now = Date.now()) {
-    for (const room of this.watchers.keys()) await this.sampleRoom(room, now);
+  async sampleRooms(now3 = Date.now()) {
+    for (const room of this.watchers.keys()) await this.sampleRoom(room, now3);
   }
   /**
    * One room's count now (the minute's, replaced as it changes), sent at once to the pages following it.
    * Taken each minute, and also the moment someone starts or stops watching the room, so a page sees a
    * peer come and go within seconds, not at the next minute.
    */
-  async sampleRoom(room, now = Date.now()) {
+  async sampleRoom(room, now3 = Date.now()) {
     const peers = this.watchers.get(room);
     if (!peers) return;
     const linked = new Set(this.node.getConnectedPeers());
@@ -4024,11 +4549,11 @@ var StorageServer = class {
       if (role && role !== "client") roles++;
       else people.push(who);
     }
-    await this.history.sample(room, people, roles, now).catch(() => {
+    await this.history.sample(room, people, roles, now3).catch(() => {
     });
     const following = this.followers.get(room);
     if (following?.size) {
-      const c = await this.history.current(room, now);
+      const c = await this.history.current(room, now3);
       const one = (p) => p ? packPoints([p])[0] : void 0;
       const msg = { pp: PP, t: "roomnow", room, minute: one(c.minute), five: one(c.five), hour: one(c.hour), day: one(c.day) };
       for (const peer of following.keys()) if (linked.has(peer)) this.send(peer, msg);
@@ -4037,6 +4562,7 @@ var StorageServer = class {
   async close() {
     if (this.timer) clearInterval(this.timer);
     if (this.sampler) clearInterval(this.sampler);
+    if (this.sweeper) clearInterval(this.sweeper);
     if (this.statsTimer) clearInterval(this.statsTimer);
     await this.node.destroy().catch(() => {
     });
@@ -4088,6 +4614,8 @@ var StorageServer = class {
       if (have.once) return { ok: have.at === rec.at, ...have.at === rec.at ? {} : { why: "frozen" } };
       if (have.at >= rec.at) return { ok: true };
     }
+    if (this.store.clearedAt && rec.at <= await this.store.clearedAt(rec.room, rec.slot)) return { ok: true, why: "cleared" };
+    rec.seen = Date.now();
     await this.store.put(rec);
     this.onChange?.(rec);
     return { ok: true };
@@ -4098,8 +4626,8 @@ var StorageServer = class {
     if (!owner || typeof data.sig !== "string" || typeof data.at !== "number" || Math.abs(Date.now() - data.at) > STATS_SKEW_MS) return false;
     let signer = owner;
     if (typeof data.by === "string") {
-      const now = Date.now();
-      const valid = typeof data.until === "number" && (data.until === 0 || data.until >= now) && typeof data.gsig === "string" && await verifyMessage(grantText(owner, data.by, data.until), data.gsig, owner).catch(() => false) && !await this.revoked.has(data.by);
+      const now3 = Date.now();
+      const valid = typeof data.until === "number" && (data.until === 0 || data.until >= now3) && typeof data.gsig === "string" && await verifyMessage(grantText(owner, data.by, data.until), data.gsig, owner).catch(() => false) && !await this.revoked.has(data.by);
       signer = valid ? data.by : null;
     }
     if (!signer) return false;
@@ -4127,7 +4655,7 @@ var StorageServer = class {
         const before = await this.store.get(rec.room, rec.slot);
         const result = await this.take(rec);
         this.send(from, { pp: PP, t: "ack", req: data.req, ...result, at: rec.at });
-        if (result.ok && (!before || before.at < rec.at)) {
+        if (result.ok && !result.why && (!before || before.at < rec.at)) {
           for (const peer of this.watchers.get(rec.room)?.keys() ?? []) if (peer !== from) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
           const closest = closestIds(rec.room, await this.servers(), this.hashed).filter((id) => id !== this.node.getClientId());
           for (const id of closest) this.send(id, { pp: PP, t: "sync", recs: [rec] });
@@ -4140,10 +4668,12 @@ var StorageServer = class {
         return;
       }
       case "list": {
-        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === "string" ? data.tag : void 0)).map(strip) : [];
+        const now3 = Date.now();
+        const since = typeof data.since === "number" && Number.isFinite(data.since) ? data.since : null;
+        const recs = validRoom(data.room) ? (await this.store.list(data.room, typeof data.tag === "string" ? data.tag : void 0)).filter((r) => since === null || (r.seen ?? 0) > since).map(strip) : [];
         const parts = batches(recs);
         if (!parts.length) parts.push([]);
-        parts.forEach((part, i) => this.send(from, { pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1 }));
+        parts.forEach((part, i) => this.send(from, { pp: PP, t: "listed", req: data.req, recs: part, more: i < parts.length - 1, now: now3 }));
         return;
       }
       case "watch": {
@@ -4160,17 +4690,29 @@ var StorageServer = class {
         const ok = !!this.store.putBlob && validId(data.addr) && !!sealed && sealed.length <= MAX_BLOB_BYTES + 64;
         if (ok) {
           const have = await this.store.getBlob(data.addr);
+          const lease = data.lease === 1;
           if (!have) {
             await this.store.putBlob(data.addr, sealed);
+            if (lease) await this.store.leaseBlob?.(data.addr, Date.now());
             if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE) {
               const selfId = this.node.getClientId();
               for (const id of closestIds(data.addr, await this.servers(), this.hashed)) {
-                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: "bput", addr: data.addr, d: typeof data.d === "string" ? data.d : toB64(sealed) });
+                if (id !== selfId && id !== from && this.node.getConnectedPeers().includes(id)) this.send(id, { pp: PP, t: "bput", addr: data.addr, d: typeof data.d === "string" ? data.d : toB64(sealed), ...lease ? { lease: 1 } : {} });
               }
             }
+          } else if (!lease) {
+            await this.store.keepBlob?.(data.addr);
+          } else if (await this.store.blobLease?.(data.addr) != null) {
+            await this.store.leaseBlob?.(data.addr, Date.now());
           }
         }
         if (data.req) this.send(from, { pp: PP, t: "back", req: data.req, ok });
+        return;
+      }
+      case "renew": {
+        if (!Array.isArray(data.addrs) || !this.store.blobLease || !this.store.leaseBlob) return;
+        const now3 = Date.now();
+        for (const a of data.addrs.slice(0, 5e3)) if (validId(a) && await this.store.blobLease(a) != null) await this.store.leaseBlob(a, now3);
         return;
       }
       case "bget": {
@@ -4240,13 +4782,28 @@ var StorageServer = class {
         this.send(from, { pp: PP, t: "revoked", req: data.req, ok });
         return;
       }
+      case "clear": {
+        const by = typeof data.by === "string" && data.by ? data.by : null;
+        const signer = by ? validRoom(data.room) && data.room === await ownedRoomOf(by) ? by : null : this.owner();
+        const erase = data.erase === true;
+        const id = this.node.getClientId() ?? "";
+        const fine = !!signer && validRoom(data.room) && validSlots(data.slots) && typeof data.sig === "string" && typeof data.at === "number" && Math.abs(Date.now() - data.at) <= STATS_SKEW_MS && await verifyMessage(clearText(id, data.room, data.slots, data.at, erase), data.sig, signer).catch(() => false);
+        if (!fine) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "not-owner" });
+        if (!this.store.remove) return void this.send(from, { pp: PP, t: "clearr", req: data.req, ok: false, why: "unsupported" });
+        const moved = await this.store.remove(data.room, data.slots, data.at, erase ? { erase: true } : void 0);
+        this.send(from, { pp: PP, t: "clearr", req: data.req, ok: true, moved });
+        for (const peer of this.watchers.get(data.room)?.keys() ?? []) {
+          this.send(peer, { pp: PP, t: "cleared", room: data.room, slots: data.slots, at: data.at, sig: data.sig, by: signer, ...erase ? { erase: true } : {} });
+        }
+        return;
+      }
       case "sync": {
         if (this.node.getPeerRole(from) !== STORAGE_SERVER_ROLE || !Array.isArray(data.recs)) return;
         for (const rec of data.recs) {
           if (!validRecord(rec) || !validId(rec.wh)) continue;
           const before = await this.store.get(rec.room, rec.slot);
           const result = await this.take(rec);
-          if (result.ok && (!before || before.at < rec.at)) {
+          if (result.ok && !result.why && (!before || before.at < rec.at)) {
             for (const peer of this.watchers.get(rec.room)?.keys() ?? []) this.send(peer, { pp: PP, t: "changed", rec: strip(rec) });
           }
         }
@@ -4304,15 +4861,647 @@ var StorageServer = class {
         const sealed = await this.store.getBlob(addr);
         if (!sealed) continue;
         const d = toB64(sealed);
-        for (const id of todo) this.send(id, { pp: PP, t: "bput", addr, d });
+        const lease = await this.store.blobLease?.(addr) != null;
+        for (const id of todo) this.send(id, { pp: PP, t: "bput", addr, d, ...lease ? { lease: 1 } : {} });
         this.placedBlobs.set(addr, [...given.filter((id) => closest.includes(id)), ...todo]);
       }
     }
   }
 };
 
+// src/pages.ts
+var ROOT_KEY = "pages";
+var DEFAULT_PAGE_BYTES = 32 * 1024;
+var PAGES_PER_CHUNK = 256;
+var PIECE_GAP = 1e3;
+var MAX_TERM = 64;
+var BM25_K1 = 1.2;
+var BM25_B = 0.75;
+var LANES = 6;
+var READ_LANES = 16;
+var READ_AHEAD = 4;
+async function inLanes(items, n, f) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await f(items[i]);
+    }
+  }));
+  return out;
+}
+var PUT_TRIES = 5;
+var emptyRoot = (search) => ({ v: 1, kind: "peerpigeon-pages", trees: { d: { chunks: [], n: 0 }, i: { chunks: [], n: 0 } }, docs: 0, words: 0, nextDoc: 0, search, index: 2, at: 0 });
+var turn = () => new Promise((r) => setTimeout(r, 0));
+var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+var enc = new TextEncoder();
+var dec = new TextDecoder();
+var b64 = (b) => {
+  let s = "";
+  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768));
+  return btoa(s);
+};
+var unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+var sizeOf = (e) => JSON.stringify(e).length + 1;
+function spot(list, key, first) {
+  let lo = 0, hi = list.length - 1, at = 0;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    if (first(list[mid]) <= key) {
+      at = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return at;
+}
+function find(entries, key) {
+  let lo = 0, hi = entries.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1, k = entries[mid][0];
+    if (k === key) return mid;
+    if (k < key) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -lo - 1;
+}
+async function sortChanges(list) {
+  const RUN = 8192;
+  const tagged = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    tagged[i] = [list[i], i];
+    if (i % 1e5 === 0) await turn();
+  }
+  const cmp = (a, b) => a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1];
+  let runs = [];
+  for (let i = 0; i < tagged.length; i += RUN) {
+    runs.push(tagged.slice(i, i + RUN).sort(cmp));
+    await turn();
+  }
+  while (runs.length > 1) {
+    const next = [];
+    for (let r = 0; r < runs.length; r += 2) {
+      const a = runs[r], b = runs[r + 1];
+      if (!b) {
+        next.push(a);
+        continue;
+      }
+      const out2 = new Array(a.length + b.length);
+      let i = 0, j = 0, k = 0;
+      while (i < a.length || j < b.length) {
+        out2[k++] = j >= b.length || i < a.length && cmp(a[i], b[j]) <= 0 ? a[i++] : b[j++];
+        if (k % 1e4 === 0) await turn();
+      }
+      next.push(out2);
+    }
+    runs = next;
+  }
+  const out = [];
+  let n = 0;
+  for (const [x] of runs[0] ?? []) {
+    if (out.length && out[out.length - 1][0] === x[0]) out[out.length - 1] = x;
+    else out.push(x);
+    if (++n % 1e4 === 0) await turn();
+  }
+  return out;
+}
+var segmenter = (() => {
+  try {
+    return typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(void 0, { granularity: "word" }) : null;
+  } catch {
+    return null;
+  }
+})();
+function pagesTerm(word) {
+  return word.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().normalize("NFC").slice(0, MAX_TERM);
+}
+function pagesWords(text) {
+  const out = [];
+  if (segmenter) {
+    for (const s of segmenter.segment(text)) if (s.isWordLike) {
+      const t = pagesTerm(s.segment);
+      if (t && !/\s/.test(t)) out.push(t);
+    }
+  } else {
+    for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
+      const t = pagesTerm(m[0]);
+      if (t) out.push(t);
+    }
+  }
+  return out;
+}
+function wordsOf(value) {
+  const terms = /* @__PURE__ */ new Map();
+  let pos = 0, length = 0;
+  const walk = (v, depth) => {
+    if (depth > 64 || v === null || v === void 0) return;
+    if (typeof v === "string") {
+      for (const t of pagesWords(v)) {
+        let l = terms.get(t);
+        if (!l) terms.set(t, l = []);
+        l.push(pos++);
+        length++;
+      }
+      pos += PIECE_GAP;
+    } else if (Array.isArray(v)) for (const x of v) walk(x, depth + 1);
+    else if (typeof v === "object") for (const k of Object.keys(v).sort()) walk(v[k], depth + 1);
+  };
+  walk(value, 0);
+  return { terms, length };
+}
+var postingKey = (term, doc) => `t ${term} ${doc}`;
+var docKey = (doc) => `d ${doc}`;
+var keyKey = (key) => `k ${key}`;
+var PeerPigeonPages = class {
+  constructor(room, blobs, options) {
+    this.key = null;
+    this.root = null;
+    /** Pages and chunks by hash: they never change, so once read they are kept (a few hundred at most). */
+    this.cache = /* @__PURE__ */ new Map();
+    /** Pages being read now: asked for twice, read once. */
+    this.reading = /* @__PURE__ */ new Map();
+    this.writing = Promise.resolve();
+    const name = String(options?.name ?? "").trim();
+    if (!name) throw new Error("A pages store needs a name");
+    this.name = name;
+    this.room = room;
+    this.blobs = blobs;
+    this.passphrase = String(options.passphrase ?? "");
+    this.secret = String(options.secret ?? "");
+    this.encrypted = !!(this.passphrase || this.secret);
+    this.pageBytes = Math.max(4096, Math.min(12e4, Number(options.pageBytes) || DEFAULT_PAGE_BYTES));
+    this.wantSearch = options.search !== false;
+    this.textOf = typeof options.text === "function" ? options.text : (_key, value) => value;
+    this.lease = options.lease === true;
+  }
+  // ---------------------------------------------------------------- sealing
+  async cryptoKey() {
+    if (this.key) return this.key;
+    if (this.secret) {
+      const raw = await subtle().digest("SHA-256", enc.encode(`peerpigeon-pages-key-v1|${this.name}|${this.secret}`));
+      this.key = await subtle().importKey("raw", raw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      return this.key;
+    }
+    const base = await subtle().importKey("raw", enc.encode(this.passphrase), "PBKDF2", false, ["deriveKey"]);
+    this.key = await subtle().deriveKey(
+      { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(`peerpigeon-pages-v1|${this.name}`), iterations: 21e4 },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    return this.key;
+  }
+  /** What leaves this device: the JSON, or (with a passphrase) its ciphertext with its IV in front. */
+  async seal(value) {
+    const plain = enc.encode(JSON.stringify(value));
+    if (!this.encrypted) return plain;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv }, await this.cryptoKey(), plain));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv);
+    out.set(ct, 12);
+    return out;
+  }
+  async open(bytes) {
+    if (!this.encrypted) return JSON.parse(dec.decode(bytes));
+    if (bytes.length < 29) throw new Error("Not this pages store\u2019s data");
+    try {
+      const plain = await subtle().decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12) }, await this.cryptoKey(), bytes.subarray(12));
+      return JSON.parse(dec.decode(plain));
+    } catch {
+      throw new Error("This pages store can\u2019t be read with that passphrase");
+    }
+  }
+  // ---------------------------------------------------------------- blobs and the root
+  async putObject(value) {
+    const bytes = await this.seal(value);
+    const h = hex(await subtle().digest("SHA-256", bytes));
+    let took = 0;
+    for (let attempt = 0; attempt < PUT_TRIES && !took; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 1e3 * attempt));
+      took = await this.blobs.putBlob(bytes, this.lease ? { lease: true } : void 0).catch((e) => {
+        if (/at most/.test(String(e?.message))) throw new Error("An entry is too big for a page of the pages store (about 150 KB at most)");
+        return 0;
+      });
+    }
+    if (!took) throw new Error("No storage server took a page of the pages store: try again once they are linked");
+    this.cache.set(h, value);
+    return h;
+  }
+  async getObject(h) {
+    const kept = this.cache.get(h);
+    if (kept !== void 0) {
+      this.cache.delete(h);
+      this.cache.set(h, kept);
+      return kept;
+    }
+    let read = this.reading.get(h);
+    if (!read) {
+      read = (async () => {
+        const bytes = await this.blobs.getBlob(h);
+        if (!bytes) throw new Error("A page of the pages could not be found on the mesh just now");
+        const value = await this.open(bytes);
+        this.cache.set(h, value);
+        if (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value);
+        return value;
+      })().finally(() => this.reading.delete(h));
+      this.reading.set(h, read);
+    }
+    return await read;
+  }
+  /** Pages wanted soon, asked for now (in the background): the read waits on them only if it gets there first. */
+  readAhead(hashes) {
+    for (const h of hashes) if (!this.cache.has(h) && !this.reading.has(h)) void this.getObject(h).catch(() => {
+    });
+  }
+  /** The pages store's root, as the storage servers have it now (a new pages store: an empty one). */
+  async load() {
+    const rec = await this.room.fetch?.("public", ROOT_KEY).catch(() => null) ?? await this.room.get("public", ROOT_KEY).catch(() => null);
+    const raw = rec?.value;
+    if (!raw) {
+      this.root = emptyRoot(this.wantSearch);
+      return this;
+    }
+    if (!!raw.enc !== this.encrypted) throw new Error(raw.enc ? "This pages store is encrypted: open it with its passphrase" : "This pages store isn\u2019t encrypted: open it without a passphrase");
+    const root = raw.enc ? await this.open(unb64(String(raw.d ?? ""))) : raw.root;
+    if (!root || root.kind !== "peerpigeon-pages" || root.v !== 1) throw new Error("Not a pages store");
+    this.root = root;
+    return this;
+  }
+  /**
+   * Every page and chunk the pages store's root names, renewed on the servers (a pages store with a lease): resolves
+   * with how many. Whether they could all be read is checked too: false when one is gone.
+   */
+  async renew() {
+    if (!this.lease || !this.blobs.renewBlobs) return { renewed: 0, whole: true };
+    const root = await this.rootNow();
+    const hashes = [];
+    let whole = true;
+    for (const tree of [root.trees.d, root.trees.i]) {
+      for (const c of tree.chunks) {
+        hashes.push(c.h);
+        try {
+          for (const p of (await this.getObject(c.h)).pages) hashes.push(p.h);
+        } catch {
+          whole = false;
+        }
+      }
+    }
+    await this.blobs.renewBlobs(hashes);
+    return { renewed: hashes.length, whole };
+  }
+  /** Starts the pages store again, empty (its pages gone from the servers): written by the next change. */
+  startOver() {
+    this.root = emptyRoot(this.wantSearch);
+    this.cache.clear();
+  }
+  async rootNow() {
+    if (!this.root) await this.load();
+    return this.root;
+  }
+  async saveRoot(root) {
+    root.at = Date.now();
+    const value = this.encrypted ? { v: 1, enc: true, d: b64(await this.seal(root)) } : { v: 1, enc: false, root };
+    await this.room.put("public", ROOT_KEY, value, { waitForServers: true });
+    this.root = root;
+  }
+  // ---------------------------------------------------------------- reading a tree
+  async pagesOf(tree) {
+    const all = [];
+    for (const c of tree.chunks) all.push(...(await this.getObject(c.h)).pages);
+    return all;
+  }
+  /** The page a key belongs on, and its entries. */
+  async pageFor(tree, key) {
+    if (!tree.chunks.length) return null;
+    const chunk = await this.getObject(tree.chunks[spot(tree.chunks, key, (c) => c.first)].h);
+    if (!chunk.pages.length) return null;
+    return (await this.getObject(chunk.pages[spot(chunk.pages, key, (p) => p.first)].h)).e;
+  }
+  async treeGet(tree, key) {
+    const e = await this.pageFor(tree, key);
+    if (!e) return void 0;
+    const i = find(e, key);
+    return i >= 0 ? e[i][1] : void 0;
+  }
+  /** Entries in key order from where a range starts, across pages, as long as `go` says so. */
+  async *treeScan(tree, range) {
+    if (!tree.chunks.length) return;
+    const from = range.gte ?? range.gt ?? range.prefix ?? "";
+    const before = (k) => range.gte !== void 0 && k < range.gte || range.gt !== void 0 && k <= range.gt || range.prefix !== void 0 && k < range.prefix;
+    const after = (k) => range.lte !== void 0 && k > range.lte || range.lt !== void 0 && k >= range.lt || range.prefix !== void 0 && !k.startsWith(range.prefix) && k > range.prefix;
+    let n = 0;
+    for (let c = spot(tree.chunks, from, (x) => x.first); c < tree.chunks.length; c++) {
+      const pages = (await this.getObject(tree.chunks[c].h)).pages;
+      for (let p = c === spot(tree.chunks, from, (x) => x.first) ? spot(pages, from, (x) => x.first) : 0; p < pages.length; p++) {
+        this.readAhead(pages.slice(p + 1, p + 1 + READ_AHEAD).map((x) => x.h));
+        const e = (await this.getObject(pages[p].h)).e;
+        let i = 0;
+        if (from) {
+          const at = find(e, from);
+          i = at >= 0 ? at : -at - 1;
+        }
+        for (; i < e.length; i++) {
+          const k = e[i][0];
+          if (before(k)) continue;
+          if (after(k)) return;
+          yield e[i];
+          if (range.limit && n + 1 >= range.limit) return;
+          if (++n % 2e3 === 0) await turn();
+        }
+      }
+    }
+  }
+  // ---------------------------------------------------------------- changing a tree
+  /**
+   * Changes (sorted by key, one per key) made to a tree: each page they land on is merged with them and
+   * written again as one or more pages; the pages they don't touch stay as they are.
+   */
+  async treeApply(tree, changes, progress) {
+    if (!changes.length) return tree;
+    const old = await this.pagesOf(tree);
+    const out = [];
+    let c = 0, n = tree.n, written = 0;
+    const writes = [];
+    let lanes = 0;
+    const write = async (entries, into) => {
+      const ref = { h: "", first: entries[0][0], n: entries.length, size: 0 };
+      into.push(ref);
+      const job = (async () => {
+        while (lanes >= LANES) await turn();
+        lanes++;
+        try {
+          ref.h = await this.putObject({ e: entries });
+        } finally {
+          lanes--;
+        }
+        progress?.(++written);
+      })();
+      writes.push(job);
+    };
+    const cut = async (entries, into) => {
+      let start = 0, bytes = 0;
+      for (let i = 0; i < entries.length; i++) {
+        const s = sizeOf(entries[i]);
+        if (bytes + s > this.pageBytes && i > start) {
+          await write(entries.slice(start, i), into);
+          start = i;
+          bytes = 0;
+        }
+        bytes += s;
+        if (i % 1e3 === 0) await turn();
+      }
+      if (start < entries.length) await write(entries.slice(start), into);
+    };
+    if (!old.length) {
+      const entries = [];
+      for (let i = 0; i < changes.length; i++) {
+        if (changes[i][1] !== void 0) entries.push(changes[i]);
+        if (i % 5e4 === 0) await turn();
+      }
+      n = entries.length;
+      if (entries.length) await cut(entries, out);
+    } else {
+      for (let p = 0; p < old.length; p++) {
+        const next = p + 1 < old.length ? old[p + 1].first : null;
+        const mine = [];
+        while (c < changes.length && (next === null || changes[c][0] < next)) mine.push(changes[c++]);
+        if (!mine.length) {
+          out.push(old[p]);
+          continue;
+        }
+        const was = (await this.getObject(old[p].h)).e;
+        const merged = [];
+        let i = 0, j = 0;
+        while (i < was.length || j < mine.length) {
+          if (j >= mine.length || i < was.length && was[i][0] < mine[j][0]) {
+            merged.push(was[i++]);
+            continue;
+          }
+          if (i < was.length && was[i][0] === mine[j][0]) {
+            i++;
+            n--;
+          }
+          const [k, v] = mine[j++];
+          if (v !== void 0) {
+            merged.push([k, v]);
+            n++;
+          }
+        }
+        if (merged.length) await cut(merged, out);
+        await turn();
+      }
+    }
+    await Promise.all(writes);
+    const chunks = [];
+    const oldChunks = /* @__PURE__ */ new Map();
+    for (const ch of tree.chunks) oldChunks.set((await this.getObject(ch.h)).pages.map((x) => x.h).join(","), ch);
+    for (let i = 0; i < out.length; i += PAGES_PER_CHUNK) {
+      const pages = out.slice(i, i + PAGES_PER_CHUNK);
+      const same = oldChunks.get(pages.map((x) => x.h).join(","));
+      chunks.push(same ?? { h: await this.putObject({ pages }), first: pages[0].first, pages: pages.length, n: pages.reduce((a, x) => a + x.n, 0) });
+    }
+    return { chunks, n };
+  }
+  /** One write at a time: each starts from the root the last one left. */
+  serial(f) {
+    const run = this.writing.then(f, f);
+    this.writing = run.catch(() => {
+    });
+    return run;
+  }
+  // ---------------------------------------------------------------- what an app uses
+  /** How big the pages store is. */
+  async stats() {
+    const r = await this.rootNow();
+    const pages = (t) => t.chunks.reduce((a, c) => a + c.pages, 0);
+    return { entries: r.trees.d.n, pages: pages(r.trees.d), indexEntries: r.trees.i.n, indexPages: pages(r.trees.i), encrypted: this.encrypted, search: r.search, updatedAt: r.at };
+  }
+  /** One entry's value (undefined: no such key). */
+  async get(key) {
+    return await this.treeGet((await this.rootNow()).trees.d, String(key));
+  }
+  /** Entries in key order: between keys, or starting with a prefix. */
+  async *range(range = {}) {
+    for await (const e of this.treeScan((await this.rootNow()).trees.d, range)) yield e;
+  }
+  /** Several entries' values at once (their pages read side by side), in the order asked. */
+  async getMany(keys) {
+    return inLanes(keys.map(String), READ_LANES, (k) => this.get(k));
+  }
+  async set(key, value) {
+    await this.setMany([[key, value]]);
+  }
+  async delete(key) {
+    await this.setMany([[key, void 0]]);
+  }
+  /**
+   * Many entries at once (an import): [key, value] pairs, or an object of them; a value of undefined
+   * deletes its key. Much faster than one at a time: each page is written once.
+   */
+  setMany(entries, onProgress) {
+    return this.serial(async () => {
+      const list = [];
+      const iter = typeof entries[Symbol.iterator] === "function" ? entries : Object.entries(entries);
+      for (const [k, v] of iter) {
+        if (typeof k !== "string") throw new Error("A key is a string");
+        list.push([k, v === void 0 ? void 0 : JSON.parse(JSON.stringify(v))]);
+      }
+      const changes = await sortChanges(list);
+      const root = JSON.parse(JSON.stringify(await this.rootNow()));
+      if (root.search && root.trees.d.n && root.index !== 2) throw new Error("This pages store was made by an earlier version: import it again under a new name");
+      const total = changes.length;
+      let pagesWritten = 0;
+      const index = [];
+      if (root.search) {
+        const fresh = !root.trees.d.n;
+        for (let i = 0; i < changes.length; i++) {
+          const [key, value] = changes[i];
+          let doc;
+          if (!fresh) {
+            const had = await this.treeGet(root.trees.d, key);
+            doc = had === void 0 ? void 0 : await this.treeGet(root.trees.i, keyKey(key));
+            if (had !== void 0 && doc) {
+              const { terms, length } = wordsOf(this.textOf(key, had));
+              for (const t of terms.keys()) index.push([postingKey(t, doc), void 0]);
+              root.docs--;
+              root.words -= length;
+              if (value === void 0) {
+                index.push([docKey(doc), void 0], [keyKey(key), void 0]);
+              }
+            }
+          }
+          if (value !== void 0) {
+            doc ?? (doc = (root.nextDoc++).toString(36));
+            const { terms, length } = wordsOf(this.textOf(key, value));
+            for (const [t, at] of terms) index.push([postingKey(t, doc), [length, ...at]]);
+            index.push([docKey(doc), [key, length]], [keyKey(key), doc]);
+            root.docs++;
+            root.words += length;
+          }
+          if (i % 100 === 0) {
+            onProgress?.({ done: i, total, stage: "indexing" });
+            await turn();
+          }
+        }
+      }
+      onProgress?.({ done: 0, total, stage: "writing" });
+      root.trees.d = await this.treeApply(root.trees.d, changes, () => onProgress?.({ done: ++pagesWritten, total, stage: "writing" }));
+      if (index.length) {
+        const merged = await sortChanges(index);
+        root.trees.i = await this.treeApply(root.trees.i, merged, () => onProgress?.({ done: ++pagesWritten, total, stage: "writing" }));
+      }
+      await this.saveRoot(root);
+      onProgress?.({ done: total, total, stage: "writing" });
+      return { written: total, pages: pagesWritten };
+    });
+  }
+  /**
+   * Full text search. Words must all be there (in any order); "a phrase" in quotes must be there as
+   * written; a word ending in * matches every word starting with it (lov*). Best first (BM25).
+   */
+  async search(query, options = {}) {
+    const started = Date.now();
+    const root = await this.rootNow();
+    if (!root.search) throw new Error("This pages store isn\u2019t indexed for search");
+    const limit = Math.max(1, Math.min(1e3, options.limit ?? 20));
+    const clauses = [];
+    for (const m of String(query ?? "").matchAll(/"([^"]*)"|(\S+)/g)) {
+      if (m[1] !== void 0) {
+        const terms2 = pagesWords(m[1]);
+        if (terms2.length) clauses.push({ kind: terms2.length > 1 ? "phrase" : "word", terms: terms2 });
+        continue;
+      }
+      const raw = m[2];
+      const star = raw.endsWith("*");
+      const terms = pagesWords(star ? raw.slice(0, -1) : raw);
+      if (!terms.length) continue;
+      if (star) {
+        clauses.push(...terms.slice(0, -1).map((t) => ({ kind: "word", terms: [t] })));
+        clauses.push({ kind: "prefix", terms: [terms[terms.length - 1]] });
+      } else clauses.push(...terms.map((t) => ({ kind: "word", terms: [t] })));
+    }
+    if (!clauses.length) return { hits: [], total: 0, ms: Date.now() - started };
+    const tree = root.trees.i;
+    const withLength = root.index === 2;
+    const lengths = /* @__PURE__ */ new Map();
+    const postings = async (term, prefix) => {
+      const out = /* @__PURE__ */ new Map();
+      for await (const [k, v] of this.treeScan(tree, { prefix: prefix ? `t ${term}` : `t ${term} ` })) {
+        const doc = k.slice(k.lastIndexOf(" ") + 1);
+        let at = v;
+        if (withLength) {
+          lengths.set(doc, at[0]);
+          at = at.slice(1);
+        }
+        const had = out.get(doc);
+        if (had) had.push(...at);
+        else out.set(doc, [...at]);
+      }
+      return out;
+    };
+    const scored = [];
+    let docs = null;
+    const perClause = [];
+    for (const c of clauses) {
+      let hits2;
+      if (c.kind === "phrase") {
+        const lists = [];
+        for (const t of c.terms) lists.push(await postings(t, false));
+        hits2 = /* @__PURE__ */ new Map();
+        for (const [doc, first] of lists[0]) {
+          if (!lists.every((l) => l.has(doc))) continue;
+          const sets = lists.map((l) => new Set(l.get(doc)));
+          const at = first.filter((p) => sets.every((s, i) => s.has(p + i)));
+          if (at.length) hits2.set(doc, at);
+        }
+      } else hits2 = await postings(c.terms[0], c.kind === "prefix");
+      perClause.push({ tf: new Map([...hits2].map(([d, p]) => [d, p.length])), df: hits2.size });
+      const was = docs;
+      docs = was ? new Map([...was.entries()].filter((x) => hits2.has(x[0]))) : hits2;
+      if (!docs.size) break;
+      await turn();
+    }
+    const found = docs ? [...docs.keys()] : [];
+    for (const doc of found) scored.push({ doc, tf: perClause.map((x) => x.tf.get(doc) ?? 0), df: perClause.map((x) => x.df) });
+    const N = Math.max(1, root.docs);
+    const avg = root.words / N || 1;
+    if (!withLength) {
+      const ds = await inLanes(scored, READ_LANES, (x) => this.treeGet(tree, docKey(x.doc)));
+      scored.forEach((x, i) => {
+        if (ds[i]) lengths.set(x.doc, ds[i][1]);
+      });
+    }
+    const ranked = [];
+    for (let i = 0; i < scored.length; i++) {
+      const s = scored[i];
+      const len = lengths.get(s.doc) || 1;
+      let score = 0;
+      for (let j = 0; j < s.tf.length; j++) {
+        const idf = Math.log(1 + (N - s.df[j] + 0.5) / (s.df[j] + 0.5));
+        score += idf * (s.tf[j] * (BM25_K1 + 1)) / (s.tf[j] + BM25_K1 * (1 - BM25_B + BM25_B * len / avg));
+      }
+      ranked.push({ doc: s.doc, score });
+      if (i % 5e3 === 0) await turn();
+    }
+    ranked.sort((a, b) => b.score - a.score || parseInt(a.doc, 36) - parseInt(b.doc, 36));
+    const top = ranked.slice(0, limit);
+    const keys = await inLanes(top, READ_LANES, async (r) => (await this.treeGet(tree, docKey(r.doc)))?.[0]);
+    const hits = top.map((r, i) => ({ key: keys[i], score: r.score })).filter((h) => typeof h.key === "string");
+    if (options.values !== false) {
+      const values = await inLanes(hits, READ_LANES, (h) => this.get(h.key));
+      hits.forEach((h, i) => {
+        h.value = values[i];
+      });
+    }
+    return { hits, total: ranked.length, ms: Date.now() - started };
+  }
+};
+
 // src/storage.ts
 var TOMBSTONE_SPACE = "~deleted";
+var PAGES_SPACES = ["public", "user", "epublic"];
 var TOMBSTONE_KEEP_MS = 180 * 24 * 60 * 60 * 1e3;
 var MemoryStorageDriver = class {
   constructor() {
@@ -4428,6 +5617,22 @@ var PeerPigeonStorage = class {
     this.serversWait = null;
     this.serversWaitDone = null;
     this.migrating = null;
+    /** The room's pages store (pages-storage.md): its records as last folded, and when each server had taken them. */
+    this.pages = null;
+    this.pagesSeen = {};
+    this.pagesReadAt = 0;
+    this.pagesReading = null;
+    /** What the next root written says each server's time was (set by a fold just before it writes). */
+    this.foldSeen = {};
+    /** Pages store entries already checked: whether each may be read. */
+    this.checkedEntries = /* @__PURE__ */ new Map();
+    this.healMarginMs = 6e4;
+    this.healEveryMs = 36e5;
+    this.lastRenew = 0;
+    this.lastHeal = 0;
+    this.folding = null;
+    this.foldTimer = null;
+    this.lastFold = 0;
     this.instanceId = `storage-${Math.random().toString(36).slice(2, 11)}`;
     this.crossTabChannel = null;
     this.crossTabSeenNoticeIds = /* @__PURE__ */ new Set();
@@ -4445,7 +5650,13 @@ var PeerPigeonStorage = class {
     this.replicate = (Array.isArray(options.replicate) ? options.replicate : []).map((p) => String(p)).filter(Boolean);
     this.moveToServers = options.moveToServers !== false;
     this.serverWaitMs = Math.max(0, Number(options.serverWaitMs ?? 8e3));
+    this.searchOption = options.search === true;
+    this.foldOption = options.fold === false ? false : {
+      records: Math.max(1, Number(options.fold?.records ?? 200)),
+      everyMs: Math.max(1e3, Number(options.fold?.everyMs ?? 5 * 6e4))
+    };
     this.owner = String(options.owner ?? "").trim() || null;
+    this.clearers = new Set((Array.isArray(options.clearers) ? options.clearers : []).map((k) => String(k).trim()).filter(Boolean));
     this.signingKeys = options.signingKeys?.pub && options.signingKeys?.priv ? { pub: options.signingKeys.pub, priv: options.signingKeys.priv } : null;
     this.ownSigningKeys = this.signingKeys;
     this.onGossipMessageBound = (data) => {
@@ -4533,7 +5744,11 @@ var PeerPigeonStorage = class {
     if (space !== "private" && !options.silent) {
       await this.broadcastMutation(mutation);
     }
-    if (space !== "private") void this.pushToServers(mutation);
+    if (space !== "private") {
+      if (options.waitForServers) {
+        if (await this.serversLinked()) await this.pushToServers(mutation);
+      } else void this.pushToServers(mutation);
+    }
     return await this.get(space, key);
   }
   async putSystem(space, key, value, options = {}) {
@@ -4550,7 +5765,8 @@ var PeerPigeonStorage = class {
     const pk = this.makePk(space, key);
     let persisted = await driver.get(pk);
     if (!persisted && space !== "private" && await this.serversLinked()) {
-      if (await this.readFromServers(space, this.normalizeKey(key))) persisted = await driver.get(pk);
+      await this.readFromServers(space, this.normalizeKey(key));
+      persisted = await driver.get(pk);
     }
     if (!persisted) return null;
     let value;
@@ -4696,9 +5912,151 @@ var PeerPigeonStorage = class {
     out.sort((a, b) => a.key.localeCompare(b.key));
     return out;
   }
+  /**
+   * A space's records a page at a time, in key order: those after `after` (a key), at most `limit`.
+   * With the room's pages store (pages-storage.md) only the pages-store pages that page needs are read, plus what the servers
+   * took after the pages store; without one, the whole space is read, as list() does. next: the key to ask
+   * after for the following page, or null at the end.
+   */
+  async listPage(space, options = {}) {
+    const limit = Math.max(1, Math.min(1e3, Math.floor(Number(options.limit) || 50)));
+    const after = typeof options.after === "string" ? options.after : null;
+    const pages = PAGES_SPACES.includes(space) && space !== "private" && await this.serversLinked() ? await this.roomPages().catch(() => null) : null;
+    if (!pages) {
+      const all = (await this.list(space)).filter((r) => after === null || r.key > after);
+      return { records: all.slice(0, limit), next: all.length > limit ? all[limit - 1].key : null };
+    }
+    const recent = await this.recentOf(space);
+    const persisted = /* @__PURE__ */ new Map();
+    let more = false;
+    try {
+      const prefix = `${space} `;
+      let n = 0;
+      for await (const [, m] of pages.range({ prefix, ...after !== null ? { gt: prefix + after } : {}, limit: limit + recent.size + 1 })) {
+        if (++n > limit + recent.size) {
+          more = true;
+          break;
+        }
+        if (this.isStorageMutation(m) && m.space === space && !recent.has(m.key) && await this.pagesEntryOk(m)) persisted.set(m.key, m.op === "upsert" && m.record ? { ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp } : null);
+      }
+    } catch {
+      const all = (await this.list(space)).filter((r) => after === null || r.key > after);
+      return { records: all.slice(0, limit), next: all.length > limit ? all[limit - 1].key : null };
+    }
+    for (const [key, m] of recent) if (after === null || key > after) persisted.set(key, m.op === "upsert" && m.record ? { ...m.record, pk: this.makePk(space, key), updatedAt: m.timestamp } : null);
+    const driver = this.requireDriver();
+    const keys = [...persisted.keys()].sort();
+    const records = [];
+    for (const key of keys) {
+      if (records.length === limit) {
+        more = true;
+        break;
+      }
+      const here = await driver.get(this.makePk(space, key));
+      const p = here && (!persisted.get(key) || here.updatedAt >= persisted.get(key).updatedAt) ? here : persisted.get(key);
+      if (!p) continue;
+      const r = await this.recordOf(p).catch(() => null);
+      if (r) records.push(r);
+    }
+    return { records, next: more && records.length ? records[records.length - 1].key : null };
+  }
+  /**
+   * Full text search over a space's values: words in any order, "a phrase", a word's start (lov*). Best
+   * first. Uses the room's pages store's index where the room has one (search: true), and reads the rest:
+   * what the servers took after the pages store, and, for a room without an indexed pages store, everything.
+   */
+  async search(space, query, options = {}) {
+    const limit = Math.max(1, Math.min(1e3, Math.floor(Number(options.limit) || 20)));
+    const pages = PAGES_SPACES.includes(space) && await this.serversLinked() ? await this.roomPages().catch(() => null) : null;
+    const indexed = pages ? (await pages.stats().catch(() => null))?.search ?? false : false;
+    const hits = [];
+    const taken = /* @__PURE__ */ new Set();
+    let rest;
+    if (pages && indexed) {
+      const recent = await this.recentOf(space);
+      try {
+        const found = await pages.search(query, { limit: limit + recent.size, values: true });
+        for (const h of found.hits) {
+          const m = h.value;
+          if (!m || !this.isStorageMutation(m) || m.space !== space || recent.has(m.key) || m.op !== "upsert" || !m.record || !await this.pagesEntryOk(m)) continue;
+          const r = await this.recordOf({ ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp }).catch(() => null);
+          if (r) {
+            hits.push({ ...r, score: h.score });
+            taken.add(r.key);
+          }
+        }
+        rest = [];
+        for (const m of recent.values()) {
+          if (m.op !== "upsert" || !m.record) continue;
+          const r = await this.recordOf({ ...m.record, pk: this.makePk(space, m.key), updatedAt: m.timestamp }).catch(() => null);
+          if (r) rest.push(r);
+        }
+      } catch {
+        rest = await this.list(space);
+        hits.length = 0;
+        taken.clear();
+      }
+    } else {
+      rest = await this.list(space);
+    }
+    if (rest.length) {
+      const blobs = /* @__PURE__ */ new Map();
+      const roots = /* @__PURE__ */ new Map();
+      const memory = new PeerPigeonPages(
+        { put: async (_s, k, v) => {
+          roots.set(k, v);
+        }, get: async (_s, k) => roots.has(k) ? { value: roots.get(k) } : null },
+        { putBlob: async (b) => {
+          blobs.set([...new Uint8Array(await subtle().digest("SHA-256", b))].map((x) => x.toString(16).padStart(2, "0")).join(""), b);
+          return 1;
+        }, getBlob: async (h) => blobs.get(h) ?? null },
+        { name: "search", search: true }
+      );
+      await memory.setMany(rest.filter((r) => !taken.has(r.key)).map((r) => [r.key, r.value]));
+      const found = await memory.search(query, { limit });
+      const byKey = new Map(rest.map((r) => [r.key, r]));
+      for (const h of found.hits) {
+        const r = byKey.get(h.key);
+        if (r) hits.push({ ...r, score: h.score });
+      }
+    }
+    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+  /** The newest change to each of a space's keys that the servers took after the room's pages store. */
+  async recentOf(space) {
+    const out = /* @__PURE__ */ new Map();
+    if (!this.servers || !this.serverIds) return out;
+    const { tag } = await this.slotOf(space, "");
+    const { recs } = await this.servers.listSince(this.serverIds.room, tag, this.pagesSeen);
+    for (const rec of recs) {
+      const m = await this.decryptSyncEnvelope(rec.blob);
+      if (!this.isStorageMutation(m) || m.space !== space) continue;
+      const had = out.get(m.key);
+      if (!had || had.timestamp < m.timestamp) out.set(m.key, m);
+    }
+    return out;
+  }
+  /** A record as list() gives it. */
+  async recordOf(record) {
+    return {
+      space: record.space,
+      key: record.key,
+      value: await this.decodeValueForRead(record, this.userId),
+      ownerId: record.ownerId,
+      modifiedBy: record.modifiedBy ?? null,
+      signer: record.signer ?? null,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      version: this.normalizeStorageVersion(record.version, this.versionSourceToken(record.ownerId ?? this.userId))
+    };
+  }
   async close() {
     if (this.closed) return;
     this.closed = true;
+    if (this.foldTimer) {
+      clearTimeout(this.foldTimer);
+      this.foldTimer = null;
+    }
     this.servers = null;
     this.serversReady = false;
     this.serversWaitDone?.();
@@ -4773,9 +6131,13 @@ var PeerPigeonStorage = class {
           });
           void this.pullFromServers().catch(() => {
           });
+          this.scheduleFold();
         }
       } else if (event.type === "changed" && event.rec.room === room) {
         void this.applyServerRecord(event.rec, false).catch(() => {
+        });
+      } else if (event.type === "cleared" && event.room === room) {
+        void this.applyServerClear(event).catch(() => {
         });
       }
     });
@@ -4787,6 +6149,7 @@ var PeerPigeonStorage = class {
       });
       void this.pullFromServers().catch(() => {
       });
+      this.scheduleFold();
     }
   }
   /**
@@ -4807,6 +6170,35 @@ var PeerPigeonStorage = class {
         await this.applyRemoteMutation(mutation).catch(() => false);
       }
     }
+  }
+  /**
+   * The owner erasing this owned room from its storage servers: every record of it they keep (and its
+   * deletes) goes for good, not set aside, signed with the owner's key. Pages reading the room drop it.
+   * How many records went; null when no server could be asked or none took it (an older server, say).
+   */
+  async eraseFromServers(waitMs = 6e3) {
+    if (!this.owner || !this.servers || !this.serverIds || this.signingKeys?.pub !== this.owner) return null;
+    const priv = this.signingKeys.priv;
+    const room = this.serverIds.room;
+    const tags = /* @__PURE__ */ new Set();
+    for (const space of ["public", "user", "frozen", "epublic"]) tags.add((await this.slotOf(space, "")).tag);
+    tags.add((await this.pagesSlot()).tag);
+    let erased = 0, took = false;
+    for (const id of this.servers.serversFor(room)) {
+      const recs = await this.servers.listAt(id, room, waitMs).catch(() => null);
+      if (!recs) continue;
+      const slots = recs.filter((r) => tags.has(r.tag)).map((r) => r.slot);
+      if (!slots.length) {
+        took = true;
+        continue;
+      }
+      const n = await this.servers.clearAt(id, room, slots, (text) => signMessage(text, priv), waitMs, { erase: true, by: this.owner }).catch(() => null);
+      if (n !== null) {
+        took = true;
+        erased += n;
+      }
+    }
+    return took ? erased : null;
   }
   /**
    * Sign this peer's changes as an account from now on: its keys (after the
@@ -4886,6 +6278,49 @@ var PeerPigeonStorage = class {
       return 0;
     }
   }
+  /**
+   * Records cleared off a server by a key this node trusts to clear (clearers): its copies of them as old
+   * or older go, each with a tombstone so a peer that still has one does not bring it back.
+   */
+  async applyServerClear(c) {
+    if (!(this.clearers.has(c.by) || !!this.owner && c.by === this.owner) || !this.serverIds) return 0;
+    if (!await verifyMessage2(clearText(c.server, c.room, c.slots, c.at, !!c.erase), c.sig, c.by).catch(() => false)) return 0;
+    const slots = new Set(c.slots);
+    const driver = this.requireDriver();
+    let dropped = 0;
+    for (const space of ["public", "user", "frozen", "epublic"]) {
+      for (const record of await driver.listBySpace(space)) {
+        if (this.closed) return dropped;
+        if (record.updatedAt > c.at || !slots.has((await this.slotOf(space, record.key)).slot)) continue;
+        const mutation = {
+          __ppType: "pp-storage-op-v1",
+          opId: this.makeMutationId(this.userId),
+          op: "delete",
+          space,
+          key: record.key,
+          actorId: c.by,
+          timestamp: c.at,
+          record: null,
+          ownerId: null
+        };
+        await driver.delete(record.pk);
+        await this.keepTombstone(mutation, null);
+        dropped++;
+        this.emitChange({ origin: "remote", op: "delete", record: null, space, key: record.key, actorId: c.by });
+        this.publishCrossTabNotice({
+          __ppType: "pp-storage-cross-tab-v1",
+          id: mutation.opId,
+          source: this.instanceId,
+          op: "delete",
+          space,
+          key: record.key,
+          actorId: c.by,
+          timestamp: c.at
+        });
+      }
+    }
+    return dropped;
+  }
   /** A record from a server: decrypted, checked like any change from the mesh, and kept here. */
   async applyServerRecord(rec, asked) {
     const mutation = await this.decryptSyncEnvelope(rec.blob);
@@ -4908,17 +6343,243 @@ var PeerPigeonStorage = class {
     if (!this.servers || !this.serverIds) return [];
     try {
       const { tag } = await this.slotOf(space, "");
-      const out = [];
-      for (const rec of await this.servers.list(this.serverIds.room, tag)) {
-        const mutation = await this.decryptSyncEnvelope(rec.blob);
-        if (this.isStorageMutation(mutation) && mutation.op === "upsert" && mutation.record && mutation.space === space) {
-          out.push({ ...mutation.record, pk: this.makePk(space, mutation.key), updatedAt: mutation.timestamp });
+      const newest = /* @__PURE__ */ new Map();
+      const pages = space === "frozen" ? null : await this.roomPages().catch(() => null);
+      let since = {};
+      if (pages) {
+        try {
+          for await (const [, m] of pages.range({ prefix: `${space} ` })) {
+            if (this.isStorageMutation(m) && m.space === space && await this.pagesEntryOk(m)) newest.set(m.key, m);
+          }
+          since = this.pagesSeen;
+        } catch {
+          newest.clear();
+          since = {};
         }
+      }
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, since);
+      for (const rec of recs) {
+        const mutation = await this.decryptSyncEnvelope(rec.blob);
+        if (!this.isStorageMutation(mutation) || mutation.space !== space) continue;
+        const had = newest.get(mutation.key);
+        if (!had || had.timestamp < mutation.timestamp) newest.set(mutation.key, mutation);
+      }
+      const out = [];
+      for (const mutation of newest.values()) {
+        if (mutation.op === "upsert" && mutation.record) out.push({ ...mutation.record, pk: this.makePk(space, mutation.key), updatedAt: mutation.timestamp });
       }
       return out;
     } catch {
       return [];
     }
+  }
+  // ---------------------------------------------------------------- the room's pages store (pages-storage.md)
+  /** Where the room's pages store's root is kept on the servers: a slot and space of its own, apart from records. */
+  async pagesSlot() {
+    const seed = this.serverIds.seed;
+    const slot = await sha256Hex(`${seed}:pages-root`);
+    return { slot, tag: (await sha256Hex(`${seed}:pages`)).slice(0, 16), write: await sha256Hex(`${seed}:write:${slot}`) };
+  }
+  /** The pages store's root as a record on the servers, sealed for the room like records are. */
+  pagesRoom() {
+    const read = async () => {
+      if (!this.servers || !this.serverIds) return null;
+      const rec = await this.servers.get(this.serverIds.room, (await this.pagesSlot()).slot);
+      if (!rec) return null;
+      const payload = await this.decryptSyncEnvelope(rec.blob);
+      if (!payload || payload.__ppType !== "pp-storage-pages-v1") return null;
+      this.pagesSeen = payload.seen && typeof payload.seen === "object" ? payload.seen : {};
+      return { value: payload.root };
+    };
+    return {
+      get: read,
+      fetch: read,
+      put: async (_space, _key, value) => {
+        if (!this.servers || !this.serverIds) throw new Error("No storage servers");
+        const { slot, tag, write } = await this.pagesSlot();
+        const blob = await this.encryptSyncPayload({ __ppType: "pp-storage-pages-v1", root: value, seen: this.foldSeen });
+        const rec = { room: this.serverIds.room, slot, tag, at: Date.now(), blob };
+        if (this.owner) {
+          if (!this.signingKeys || this.signingKeys.pub !== this.owner) throw new Error("Only the owner writes an owned room");
+          rec.owner = this.owner;
+          rec.osig = await signMessage(await ownerText(rec), this.signingKeys.priv);
+        }
+        if (!await this.servers.put(rec, write)) throw new Error("No storage server took the pages store");
+        this.pagesSeen = this.foldSeen;
+      }
+    };
+  }
+  /** The room's pages store as the servers have it now (read again at most every two seconds), or null. */
+  async roomPages() {
+    if (!this.servers || !this.serverIds || !this.serversUp()) return null;
+    if (this.pages && Date.now() - this.pagesReadAt < 2e3) return this.pages;
+    this.pagesReading ?? (this.pagesReading = (async () => {
+      const pages = this.pages ?? new PeerPigeonPages(this.pagesRoom(), this.servers, {
+        name: `peerpigeon-room:${this.serverIds.room}`,
+        secret: this.serverIds.seed,
+        search: this.searchOption,
+        // Its pages expire unless used: the records are kept on the servers apart from it.
+        lease: true,
+        // Only a record's value is searched (not who signed it, or when).
+        text: (_key, m) => this.isStorageMutation(m) && m.op === "upsert" && m.record ? m.record.value : null
+      });
+      await pages.load();
+      this.pages = pages;
+      this.pagesReadAt = Date.now();
+      void this.renewPages(pages);
+      return pages;
+    })().finally(() => {
+      this.pagesReading = null;
+    }));
+    return await this.pagesReading;
+  }
+  /**
+   * Once a day from here: the pages store's pages renewed on the servers (they drop pages nobody renews). A pages store
+   * whose pages are gone starts again: read from the records until the next fold, which makes it anew.
+   */
+  async renewPages(pages, force = false) {
+    if (!force && Date.now() - this.lastRenew < 24 * 60 * 60 * 1e3) return;
+    this.lastRenew = Date.now();
+    const { whole } = await pages.renew().catch(() => ({ whole: true }));
+    if (!whole && this.pages === pages) {
+      pages.startOver();
+      this.pagesSeen = {};
+    }
+  }
+  /** Folds now and then while the room's servers are linked (a random wait first, so peers don't all at once). */
+  scheduleFold() {
+    if (this.foldOption === false || this.foldTimer || this.closed) return;
+    const next = (ms) => {
+      this.foldTimer = setTimeout(() => {
+        this.foldTimer = null;
+        if (this.closed) return;
+        void this.fold().catch(() => null).finally(() => {
+          if (!this.closed && this.foldOption) next(this.foldOption.everyMs * (0.75 + Math.random() / 2));
+        });
+      }, ms);
+      this.foldTimer.unref?.();
+    };
+    next(15e3 + Math.random() * 45e3);
+  }
+  /**
+   * Folds the records the room's servers took since the pages store was last folded into it: the newest
+   * change to each key, each kept as it is (with its signature), so the fold can't change anybody's.
+   * Done when there are `records` of them, or `everyMs` after the last fold (force: now). Removes nothing
+   * from the servers. Resolves with how many were folded, or null when there was nothing to do.
+   */
+  fold(force = false) {
+    this.folding ?? (this.folding = this.foldNow(force).finally(() => {
+      this.folding = null;
+    }));
+    return this.folding;
+  }
+  /**
+   * Whether a pages store entry may be read as a record: signed by whoever may write it (its owner for a user
+   * record, the room's owner in an owned room), as a change from a peer must be. A signed room takes no
+   * unsigned entry. Checked once for each signature.
+   */
+  async pagesEntryOk(m) {
+    if (!PAGES_SPACES.includes(m.space)) return false;
+    const sig = m.op === "delete" ? m.sig : m.record?.sig;
+    const signerOf = m.op === "delete" ? m.signer : m.record?.signer;
+    if (typeof sig !== "string" || typeof signerOf !== "string") return !this.signingKeys && !this.owner;
+    const id = JSON.stringify([m.op, m.space, m.key, m.timestamp, m.ownerId ?? null, m.signer ?? null, sig, m.record ?? null]);
+    const known = this.checkedEntries.get(id);
+    if (known !== void 0) return known;
+    let ok = false;
+    const signer = await this.verifiedSigner(m);
+    if (signer && (!this.owner || signer === this.owner)) {
+      const ownerId = m.op === "delete" ? m.ownerId ?? null : m.record?.ownerId ?? null;
+      ok = m.space !== "user" || ownerId === signer;
+    }
+    if (this.checkedEntries.size > 5e4) this.checkedEntries.clear();
+    this.checkedEntries.set(id, ok);
+    return ok;
+  }
+  /**
+   * A fold by someone else may have left out a record this node wrote, or put an older one in its place:
+   * readers would then not see it (they ask the servers only for what came after the pages store). Once an hour
+   * (and on the first fold here), every record of the room's servers that this node signed, and that the
+   * pages store doesn't have as it is, is written again, so the servers take it as new and every reader lists it.
+   */
+  async healOwn(pages, force = false) {
+    const me = this.signingKeys?.pub;
+    if (!me || !this.servers || !this.serverIds) return 0;
+    if (!force && Date.now() - this.lastHeal < this.healEveryMs) return 0;
+    this.lastHeal = Date.now();
+    const mine = /* @__PURE__ */ new Map();
+    for (const space of PAGES_SPACES) {
+      const { tag } = await this.slotOf(space, "");
+      const { recs } = await this.servers.listSince(this.serverIds.room, tag, {});
+      for (const rec of recs) {
+        const m = await this.decryptSyncEnvelope(rec.blob);
+        if (!this.isStorageMutation(m) || m.space !== space || m.op !== "upsert" || m.record?.signer !== me) continue;
+        if (!await this.pagesEntryOk(m)) continue;
+        const k = `${space} ${m.key}`;
+        const had = mine.get(k);
+        if (!had || had.timestamp < m.timestamp) mine.set(k, m);
+      }
+    }
+    let healed = 0;
+    for (const [k, m] of mine) {
+      if (this.closed) break;
+      const inPages = await pages.get(k).catch(() => void 0);
+      if (inPages && this.isStorageMutation(inPages) && inPages.timestamp >= m.timestamp && await this.pagesEntryOk(inPages)) continue;
+      if (!await this.pagesHasPassed(m.timestamp)) continue;
+      const value = await this.decodeValueForRead(m.record, this.userId).catch(() => void 0);
+      if (value === void 0) continue;
+      await this.put(m.space, m.key, value, { waitForServers: true }).catch(() => {
+      });
+      healed++;
+    }
+    return healed;
+  }
+  /** Whether the pages store was folded after this time (a record written before it should be in it). */
+  async pagesHasPassed(at) {
+    const seen = Object.values(this.pagesSeen);
+    return seen.length > 0 && Math.min(...seen) > at + this.healMarginMs;
+  }
+  async foldNow(force) {
+    if (this.closed || !this.servers || !this.serverIds || !this.serversUp()) return null;
+    if (this.owner && this.signingKeys?.pub !== this.owner) return null;
+    const pages = await this.roomPages();
+    if (!pages) return null;
+    await this.renewPages(pages).catch(() => {
+    });
+    await this.healOwn(pages).catch(() => {
+    });
+    const since = { ...this.pagesSeen };
+    const recent = [];
+    let now3 = null;
+    for (const space of PAGES_SPACES) {
+      const { tag } = await this.slotOf(space, "");
+      const got = await this.servers.listSince(this.serverIds.room, tag, since);
+      now3 ?? (now3 = got.now);
+      for (const rec of got.recs) {
+        const mutation = await this.decryptSyncEnvelope(rec.blob);
+        if (this.isStorageMutation(mutation) && mutation.space === space && await this.pagesEntryOk(mutation)) recent.push(mutation);
+      }
+    }
+    const due = force || recent.length >= (this.foldOption ? this.foldOption.records : 200) || recent.length > 0 && Date.now() - this.lastFold >= (this.foldOption ? this.foldOption.everyMs : 3e5);
+    if (!due) return null;
+    const changes = [];
+    const newest = /* @__PURE__ */ new Map();
+    for (const m of recent) {
+      const k = `${m.space} ${m.key}`;
+      const had = newest.get(k);
+      if (!had || had.timestamp < m.timestamp) newest.set(k, m);
+    }
+    for (const [k, m] of newest) {
+      const had = await pages.get(k).catch(() => void 0);
+      if (had && had.timestamp >= m.timestamp) continue;
+      if (JSON.stringify(m).length > 1e5) continue;
+      changes.push([k, m]);
+    }
+    this.foldSeen = { ...since, ...now3 ?? {} };
+    if (changes.length || Object.keys(now3 ?? {}).some((id) => since[id] !== now3[id])) await pages.setMany(changes);
+    this.lastFold = Date.now();
+    this.pagesReadAt = Date.now();
+    return changes.length;
   }
   /**
    * The room's servers came up: everything kept here (but private) goes to
@@ -4961,7 +6622,7 @@ var PeerPigeonStorage = class {
     const driver = this.requireDriver();
     const pk = this.makePk(space, normalizedKey);
     const existing = await driver.get(pk);
-    const now = Date.now();
+    const now3 = Date.now();
     this.assertCanWrite(space, existing, actorId, this.signingKeys ? void 0 : options.ownerId, allowSystemWrite);
     const ownerId = this.resolveOwnerId(space, existing, actorId, options.ownerId);
     const modifiedBy = this.peerId || null;
@@ -4975,8 +6636,8 @@ var PeerPigeonStorage = class {
       modifiedBy,
       value: encoded.value,
       valueCipher: encoded.valueCipher,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
+      createdAt: existing?.createdAt ?? now3,
+      updatedAt: now3,
       version: nextVersion
     };
     if (this.signingKeys && space !== "private") {
@@ -4993,7 +6654,7 @@ var PeerPigeonStorage = class {
       space,
       key: normalizedKey,
       actorId,
-      timestamp: now,
+      timestamp: now3,
       record: persisted
     };
     this.emitChange({
@@ -5021,7 +6682,7 @@ var PeerPigeonStorage = class {
       space,
       key: normalizedKey,
       actorId,
-      timestamp: now
+      timestamp: now3
     });
     return mutation;
   }
@@ -5965,7 +7626,8 @@ var PeerPigeonStorage = class {
 };
 
 // src/crypto.ts
-import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, upgradePair } from "unsea";
+import { decryptMessageWithMeta, encryptMessageWithMeta, generateRandomPair, hasPostQuantumKeys, signMessage as signMessage2, upgradePair, verifyMessage as verifyMessage3 } from "unsea";
+import { peerIdOf } from "freertc/client";
 var CRYPTO_PUBLIC_INFO_TYPE = "pp-crypto-public-info-v1";
 var CRYPTO_PUBLIC_REQUEST_TYPE = "pp-crypto-public-request-v1";
 var KEY_REQUEST_MIN_INTERVAL_MS = 5e3;
@@ -5973,6 +7635,7 @@ var KEY_EXCHANGE_RETRY_DELAYS_MS = [250, 500, 1e3, 2e3, 4e3];
 var ENCRYPTED_BROADCAST_TYPE = "pp-encrypted-broadcast-v1";
 var ENCRYPTED_DIRECT_TYPE = "pp-encrypted-direct-v1";
 var ML_KEM_768_PUBLIC_KEY_CHARS = 1579;
+var publicInfoText = (p) => JSON.stringify(["peerpigeon-keys", 1, p.from, p.pub, p.epub, p.kpub ?? null, p.timestamp]);
 var PeerPigeonCryptoProtocol = class {
   constructor(mesh, gossip, options) {
     this.keyPair = null;
@@ -5994,8 +7657,12 @@ var PeerPigeonCryptoProtocol = class {
     };
     this.onSignalingConnectedBound = () => {
       this.registerLocalKey();
-      this.announcePublicKey();
+      this.signLocalInfo().then(() => this.announcePublicKey()).catch((error) => this.emitError(error));
     };
+    /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
+    this.signedLocalInfo = null;
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    this.signedKeyPeers = /* @__PURE__ */ new Set();
     this.keyRequestedAt = /* @__PURE__ */ new Map();
     const roomId = String(options.roomId ?? "").trim();
     if (!roomId) throw new Error("PeerPigeonCryptoProtocol requires a non-empty roomId");
@@ -6011,6 +7678,42 @@ var PeerPigeonCryptoProtocol = class {
       keyDiscoveryTimeoutMs: options.keyDiscoveryTimeoutMs ?? 8e3
     };
   }
+  async signLocalInfo() {
+    const peerId = String(this.mesh.getClientId() ?? "").trim();
+    const identity = this.mesh.getPeerIdentity?.() ?? null;
+    if (!peerId || !this.keyPair || !identity || identity.peerId !== peerId) return;
+    if (this.signedLocalInfo?.from === peerId) return;
+    const info = {
+      __ppType: CRYPTO_PUBLIC_INFO_TYPE,
+      from: peerId,
+      pub: this.keyPair.pub,
+      epub: this.keyPair.epub,
+      ...this.keyPair.kpub ? { kpub: this.keyPair.kpub } : {},
+      timestamp: Date.now()
+    };
+    this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await signMessage2(publicInfoText(info), identity.privateKey) };
+  }
+  /**
+   * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+   * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+   */
+  async acceptPublicInfo(payload) {
+    if (payload.from === this.mesh.getClientId()) return;
+    if (payload.idKey === void 0 && payload.idSig === void 0) {
+      const transition = !this.mesh.getPeerIdentity?.() || this.mesh.getIdentityMode?.() !== "required";
+      if (transition && !this.signedKeyPeers.has(payload.from)) this.upsertPublicKey(payload.from, payload);
+      return;
+    }
+    if (typeof payload.idKey !== "string" || typeof payload.idSig !== "string" || !Number.isFinite(payload.timestamp)) return;
+    try {
+      if (await peerIdOf(payload.idKey) !== payload.from) return;
+      if (!await verifyMessage3(publicInfoText(payload), payload.idSig, payload.idKey)) return;
+    } catch {
+      return;
+    }
+    this.signedKeyPeers.add(payload.from);
+    this.upsertPublicKey(payload.from, payload);
+  }
   async init() {
     if (this.initialized) return;
     const pair = this.options.keyPair ?? this.loadStoredKeyPair() ?? await generateRandomPair();
@@ -6023,6 +7726,8 @@ var PeerPigeonCryptoProtocol = class {
     this.mesh.on("peer:connected", this.onPeerConnectedBound);
     this.mesh.on("signaling:connected", this.onSignalingConnectedBound);
     this.registerLocalKey();
+    await this.signLocalInfo().catch(() => {
+    });
     this.announcePublicKey();
     if (this.options.announceIntervalMs > 0) {
       this.announceTimer = setInterval(() => this.announcePublicKey(), this.options.announceIntervalMs);
@@ -6053,9 +7758,9 @@ var PeerPigeonCryptoProtocol = class {
     const self = String(this.mesh.getClientId() ?? "").trim();
     const target = String(peerId ?? "").trim();
     if (!self || !target || target === self) return;
-    const now = Date.now();
-    if (now - (this.keyRequestedAt.get(target) ?? 0) < KEY_REQUEST_MIN_INTERVAL_MS) return;
-    this.keyRequestedAt.set(target, now);
+    const now3 = Date.now();
+    if (now3 - (this.keyRequestedAt.get(target) ?? 0) < KEY_REQUEST_MIN_INTERVAL_MS) return;
+    this.keyRequestedAt.set(target, now3);
     if (this.keyRequestedAt.size > 512) this.keyRequestedAt.delete(this.keyRequestedAt.keys().next().value);
     const payload = {
       __ppType: CRYPTO_PUBLIC_REQUEST_TYPE,
@@ -6214,10 +7919,21 @@ var PeerPigeonCryptoProtocol = class {
     }
   }
   registerLocalKey() {
-    const payload = this.localPublicInfoPayload();
+    const payload = this.ownPublicInfo();
     if (payload) this.upsertPublicKey(payload.from, payload);
   }
+  /** What this peer hands out: its keys signed by its identity (null until signed for its current ID). */
   localPublicInfoPayload() {
+    const peerId = String(this.mesh.getClientId() ?? "").trim();
+    if (!peerId || this.signedLocalInfo?.from !== peerId) {
+      if (peerId) this.signLocalInfo().catch(() => {
+      });
+      return null;
+    }
+    return this.signedLocalInfo;
+  }
+  /** This peer's own keys, as it keeps them for itself. */
+  ownPublicInfo() {
     const peerId = String(this.mesh.getClientId() ?? "").trim();
     if (!peerId || !this.keyPair) return null;
     return {
@@ -6286,7 +8002,7 @@ var PeerPigeonCryptoProtocol = class {
   async handleGossipMessage(data) {
     const payload = data.message.data;
     if (this.isPublicInfo(payload)) {
-      if (data.local || !data.message.sender || payload.from === data.message.sender) this.upsertPublicKey(payload.from, payload);
+      if (!data.local) await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {
@@ -6307,7 +8023,7 @@ var PeerPigeonCryptoProtocol = class {
   async handleDirectMessage(message) {
     const payload = message.data;
     if (this.isPublicInfo(payload)) {
-      if (payload.from === message.from) this.upsertPublicKey(payload.from, payload);
+      await this.acceptPublicInfo(payload);
       return;
     }
     if (this.isPublicRequest(payload)) {
@@ -6353,6 +8069,1901 @@ var PeerPigeonCryptoProtocol = class {
     }
   }
 };
+
+// src/media.ts
+var MEDIA_PAYLOAD_PREFIX = "pp-media-";
+var ANNOUNCE = "pp-media-announce";
+var END = "pp-media-end";
+var JOIN = "pp-media-join";
+var ATTACH = "pp-media-attach";
+var REPORT = "pp-media-report";
+var PING = "pp-media-ping";
+var PONG = "pp-media-pong";
+var ANNOUNCE_MS = 4e3;
+var ANNOUNCE_STALE_MS = 13e3;
+var REPORT_MS = 2500;
+var MEMBER_STALE_MS = 8e3;
+var PARENT_SILENT_MS = 3e3;
+var LINK_WAIT_MS = 8e3;
+var CHANNEL_OPEN_MS = 6e3;
+var KEY_REQUEST_MIN_MS = 500;
+var KEY_INTERVAL_MS = 2e3;
+var FRAGMENT_LIFETIME_MS = 250;
+var PING_MS = 5e3;
+var CHILD_BACKLOG_BYTES = 1e6;
+var AUDIO_RATE = 48e3;
+var AUDIO_FRAME = 960;
+var HEADER = 30;
+var FRAGMENT = 15e3;
+var KEY_REQUEST = 75;
+var LEVELS_WANTED = 76;
+var FLAG_KEY = 1;
+var FLAG_AUDIO = 2;
+var QUALITY_LEVEL = { low: 0, medium: 1, high: 2 };
+var LEVEL_NAMES = ["low", "medium", "high"];
+var Counter = class {
+  constructor() {
+    this.frames = 0;
+    this.bytes = 0;
+    this.windowAt = Date.now();
+    this.fps = 0;
+    this.kbps = 0;
+    this.delaySum = 0;
+    this.delayCount = 0;
+    this.delayMs = null;
+    this.forwardSum = 0;
+    this.forwardCount = 0;
+    this.forwardMs = null;
+    this.dropped = 0;
+    this.keyRequests = 0;
+    this.lastRecoveryMs = null;
+    this.recoveries = 0;
+    this.totalFrames = 0;
+  }
+  roll(now3) {
+    const span = (now3 - this.windowAt) / 1e3;
+    if (span < 1) return;
+    this.fps = Math.round(this.frames / span);
+    this.kbps = Math.round(this.bytes * 8 / 1e3 / span);
+    this.delayMs = this.delayCount ? Math.round(this.delaySum / this.delayCount) : this.delayMs;
+    this.forwardMs = this.forwardCount ? Math.round(this.forwardSum / this.forwardCount * 100) / 100 : this.forwardMs;
+    this.frames = 0;
+    this.bytes = 0;
+    this.delaySum = 0;
+    this.delayCount = 0;
+    this.forwardSum = 0;
+    this.forwardCount = 0;
+    this.windowAt = now3;
+  }
+};
+var now = () => Date.now();
+var randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+var channelName = (id) => `m:${id}`;
+var even = (n) => Math.max(2, Math.round(n / 2) * 2);
+var WORKLETS = `
+class PPCapture extends AudioWorkletProcessor {
+  process(inputs) { const i = inputs[0]; if (i && i.length && i[0].length) this.port.postMessage(i.map((c) => c.slice(0))); return true; }
+}
+registerProcessor('pp-capture', PPCapture);
+class PPPlay extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.q = []; this.off = 0; this.started = false;
+    this.port.onmessage = (e) => {
+      this.q.push(e.data);
+      let total = -this.off; for (const b of this.q) total += b[0].length;
+      while (total > sampleRate * 0.25 && this.q.length > 1) { total -= this.q[0][0].length - this.off; this.q.shift(); this.off = 0; }
+    };
+  }
+  process(_, outputs) {
+    const out = outputs[0]; const n = out[0].length;
+    let total = -this.off; for (const b of this.q) total += b[0].length;
+    if (!this.started && total < sampleRate * 0.06) { for (const c of out) c.fill(0); return true; }
+    this.started = total > 0;
+    let w = 0;
+    while (w < n && this.q.length) {
+      const b = this.q[0]; const take = Math.min(n - w, b[0].length - this.off);
+      for (let c = 0; c < out.length; c++) out[c].set(b[Math.min(c, b.length - 1)].subarray(this.off, this.off + take), w);
+      w += take; this.off += take;
+      if (this.off >= b[0].length) { this.q.shift(); this.off = 0; }
+    }
+    for (const c of out) c.fill(0, w);
+    if (w < n) this.started = false;
+    return true;
+  }
+}
+registerProcessor('pp-play', PPPlay);
+`;
+var workletsLoaded = /* @__PURE__ */ new WeakMap();
+function loadWorklets(context) {
+  let ready = workletsLoaded.get(context);
+  if (!ready) {
+    const url = URL.createObjectURL(new Blob([WORKLETS], { type: "application/javascript" }));
+    ready = context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+    workletsLoaded.set(context, ready);
+  }
+  return ready;
+}
+var SP_SIZE = 1024;
+async function captureNode(context, channels, take) {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, "pp-capture", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: channels, channelCountMode: "explicit" });
+    node.port.onmessage = (event) => take(event.data);
+    return node;
+  } catch {
+    const node = context.createScriptProcessor(SP_SIZE, channels, channels);
+    node.onaudioprocess = (e) => {
+      const planes = [];
+      for (let c = 0; c < e.inputBuffer.numberOfChannels; c++) planes.push(e.inputBuffer.getChannelData(c).slice());
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) e.outputBuffer.getChannelData(c).fill(0);
+      take(planes);
+    };
+    return node;
+  }
+}
+async function playNode(context) {
+  try {
+    await loadWorklets(context);
+    const node = new AudioWorkletNode(context, "pp-play", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    return { node, play: (planes) => node.port.postMessage(planes, planes.map((pl) => pl.buffer)) };
+  } catch {
+    const rate = context.sampleRate;
+    const q = [];
+    let off = 0;
+    let started = false;
+    const queued = () => {
+      let t = -off;
+      for (const b of q) t += b[0].length;
+      return t;
+    };
+    const node = context.createScriptProcessor(SP_SIZE, 1, 2);
+    node.onaudioprocess = (e) => {
+      const out = [];
+      for (let c = 0; c < e.outputBuffer.numberOfChannels; c++) out.push(e.outputBuffer.getChannelData(c));
+      const n = out[0].length;
+      if (!started && queued() < rate * 0.06) {
+        for (const c of out) c.fill(0);
+        return;
+      }
+      started = queued() > 0;
+      let w = 0;
+      while (w < n && q.length) {
+        const b = q[0];
+        const take = Math.min(n - w, b[0].length - off);
+        for (let c = 0; c < out.length; c++) out[c].set(b[Math.min(c, b.length - 1)].subarray(off, off + take), w);
+        w += take;
+        off += take;
+        if (off >= b[0].length) {
+          q.shift();
+          off = 0;
+        }
+      }
+      for (const c of out) c.fill(0, w);
+      if (w < n) started = false;
+    };
+    const play = (planes) => {
+      q.push(planes);
+      let total = queued();
+      while (total > rate * 0.25 && q.length > 1) {
+        total -= q[0][0].length - off;
+        q.shift();
+        off = 0;
+      }
+    };
+    return { node, play };
+  }
+}
+var MediaStreams = class _MediaStreams {
+  constructor(host) {
+    this.host = host;
+    this.published = /* @__PURE__ */ new Map();
+    this.watching = /* @__PURE__ */ new Map();
+    this.streams = /* @__PURE__ */ new Map();
+    /** Clock offsets to sources: their clock minus ours, ms, from the quickest recent exchange. */
+    this.offsets = /* @__PURE__ */ new Map();
+    this.offsetSamples = /* @__PURE__ */ new Map();
+    this.listeners = /* @__PURE__ */ new Map();
+    this.timers = [];
+    this.pendingAttach = /* @__PURE__ */ new Map();
+    host.gossip.on("messageReceived", ({ message, local }) => {
+      if (!local) this.onControl(message?.sender, message?.data);
+    });
+    host.gossip.on("directMessageReceived", ({ message }) => this.onControl(message?.from, message?.data));
+    host.mesh.on("peer:sidechannel", ({ peerId, name, channel }) => this.onSideChannel(peerId, name, channel));
+    host.mesh.on("peer:disconnected", (peerId) => this.onPeerGone(peerId));
+    this.timers.push(setInterval(() => this.tick(), 1e3));
+    this.timers.push(setInterval(() => this.pingSources(), PING_MS));
+  }
+  /** Whether this browser can send or receive video (WebCodecs). */
+  static supported() {
+    return typeof globalThis.VideoEncoder === "function" && typeof globalThis.VideoDecoder === "function";
+  }
+  /** Whether this browser can send or receive audio (WebCodecs' AudioEncoder and AudioDecoder, and AudioWorklet). */
+  static audioSupported() {
+    return typeof globalThis.AudioEncoder === "function" && typeof globalThis.AudioDecoder === "function" && typeof globalThis.AudioWorkletNode === "function";
+  }
+  on(event, handler) {
+    const set = this.listeners.get(event) ?? /* @__PURE__ */ new Set();
+    set.add(handler);
+    this.listeners.set(event, set);
+  }
+  off(event, handler) {
+    this.listeners.get(event)?.delete(handler);
+  }
+  /** The streams announced in the room (this peer's own too). */
+  list() {
+    const t = now();
+    return [...this.streams.values()].map(({ seen, ...info }) => ({ ...info, live: t - seen < ANNOUNCE_STALE_MS }));
+  }
+  stats() {
+    const out = [];
+    for (const p of this.published.values()) {
+      out.push({
+        id: p.id,
+        role: "source",
+        parent: null,
+        children: [...p.children.keys()],
+        depth: 0,
+        fps: p.stats.fps,
+        kbps: p.stats.kbps,
+        level: null,
+        levels: p.levels.filter((l) => l.encoder).map((l) => LEVEL_NAMES[l.level]),
+        quality: null,
+        audio: !!p.audio,
+        audioKbps: p.audioStats.kbps,
+        delayMs: null,
+        forwardMs: null,
+        framesDropped: p.stats.dropped,
+        keyRequests: p.stats.keyRequests,
+        lastRecoveryMs: null,
+        recoveries: 0
+      });
+    }
+    for (const w of this.watching.values()) {
+      out.push({
+        id: w.id,
+        role: "viewer",
+        parent: w.parent,
+        children: [...w.children.keys()],
+        depth: w.depth,
+        fps: w.stats.fps,
+        kbps: w.stats.kbps,
+        level: w.info.video ? LEVEL_NAMES[w.level] : null,
+        levels: levelsIn(this.neededMask(w)),
+        quality: w.info.video ? w.quality : null,
+        audio: w.info.audio,
+        audioKbps: w.audioStats.kbps,
+        delayMs: w.info.video ? w.stats.delayMs : w.audioStats.delayMs,
+        forwardMs: w.children.size ? w.stats.forwardMs : null,
+        framesDropped: w.stats.dropped,
+        keyRequests: w.stats.keyRequests,
+        lastRecoveryMs: w.stats.lastRecoveryMs,
+        recoveries: w.stats.recoveries
+      });
+    }
+    return out;
+  }
+  /** The source's tree, as it knows it: who feeds whom. */
+  tree(id) {
+    const p = this.published.get(id);
+    if (!p) return [];
+    return [...p.members.values()].map(({ peerId, parent, depth }) => ({ peerId, parent, depth }));
+  }
+  // ---------------------------------------------------------------- source
+  /**
+   * Send video, audio or both: a camera or microphone track, or a <video>/<audio> playing a file (the
+   * stream follows it: pause, seek). A track given alone is taken as video or audio by its kind.
+   */
+  async publish(input, options = {}) {
+    const given = isTrack(input) ? input.kind === "audio" ? { audio: input } : { video: input } : input;
+    if (!given.video && !given.audio) throw new Error("Nothing to send: give a video or an audio source");
+    if (given.video && !_MediaStreams.supported()) throw new Error("This browser has no WebCodecs: it cannot send video");
+    if (given.audio && !_MediaStreams.audioSupported()) throw new Error("This browser cannot encode audio here");
+    const id = randomId();
+    const opts = { fps: options.fps ?? 30, bitrate: options.bitrate ?? 15e5, maxChildren: options.maxChildren ?? 3 };
+    let video = null;
+    let ownVideo = false;
+    const levels = [];
+    if (given.video) {
+      if (isTrack(given.video)) {
+        video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.autoplay = true;
+        video.srcObject = new MediaStream([given.video]);
+        await video.play().catch(() => {
+        });
+        ownVideo = true;
+        const s = given.video.getSettings?.() ?? {};
+        opts.fps = options.fps ?? Math.min(30, Math.round(s.frameRate ?? 30));
+      } else {
+        video = given.video;
+        if (video.readyState < 1) {
+          const el = video;
+          const loaded = await new Promise((r) => {
+            const t = setTimeout(() => r(false), 1e4);
+            el.addEventListener("loadedmetadata", () => {
+              clearTimeout(t);
+              r(true);
+            }, { once: true });
+            el.addEventListener("error", () => {
+              clearTimeout(t);
+              r(false);
+            }, { once: true });
+          });
+          if (!loaded) throw new Error("This browser can\u2019t play that video");
+        }
+      }
+      const srcW = options.width ?? (video.videoWidth || 1280);
+      const srcH = options.height ?? (video.videoHeight || 720);
+      const scale = Math.min(1, (options.maxWidth ?? 1280) / srcW, (options.maxHeight ?? 720) / srcH);
+      const highW = even(srcW * scale);
+      const highH = even(srcH * scale);
+      const plan = options.levels === false ? [{ level: 2, div: 1, rate: 1, fps: opts.fps }] : [{ level: 0, div: 4, rate: 0.1, fps: Math.min(15, opts.fps) }, { level: 1, div: 2, rate: 0.3, fps: opts.fps }, { level: 2, div: 1, rate: 1, fps: opts.fps }];
+      for (const l of plan) {
+        if (l.div > 1 && highW / l.div < 120) continue;
+        levels.push({ level: l.level, width: even(highW / l.div), height: even(highH / l.div), fps: l.fps, bitrate: Math.round(opts.bitrate * l.rate), encoder: null, canvas: null, frame: 0, forceKey: true, lastKeyAt: 0, keyTimer: null, tick: 0 });
+      }
+    }
+    const info = {
+      id,
+      source: this.host.mesh.getClientId() ?? "",
+      name: options.name ?? (given.video ? "Camera" : "Audio"),
+      video: levels.length > 0,
+      audio: !!given.audio,
+      levels: levels.map((l) => ({ level: l.level, width: l.width, height: l.height, fps: l.fps, kbps: Math.round(l.bitrate / 1e3) })),
+      width: levels[levels.length - 1]?.width ?? 0,
+      height: levels[levels.length - 1]?.height ?? 0,
+      fps: levels[levels.length - 1]?.fps ?? 0,
+      live: true
+    };
+    const p = {
+      id,
+      name: info.name,
+      opts,
+      video,
+      ownVideo,
+      levels,
+      timer: null,
+      audio: null,
+      children: /* @__PURE__ */ new Map(),
+      members: /* @__PURE__ */ new Map(),
+      stats: new Counter(),
+      audioStats: new Counter(),
+      announceTimer: null,
+      info
+    };
+    this.published.set(id, p);
+    if (levels.length) {
+      const started = performance.now();
+      p.timer = workerInterval(() => this.encodeTick(p, started), Math.round(1e3 / opts.fps));
+    }
+    if (given.audio) p.audio = await this.startAudioSend(p, given.audio);
+    this.streams.set(id, { ...info, seen: now() });
+    const announce = () => this.host.gossip.broadcast({ __ppType: ANNOUNCE, ...announced(p.info) });
+    announce();
+    p.announceTimer = setInterval(announce, ANNOUNCE_MS);
+    this.emit("streams", this.list());
+    return id;
+  }
+  unpublish(id) {
+    const p = this.published.get(id);
+    if (!p) return;
+    this.published.delete(id);
+    p.timer?.();
+    p.timer = null;
+    if (p.announceTimer) clearInterval(p.announceTimer);
+    for (const l of p.levels) {
+      if (l.keyTimer) clearTimeout(l.keyTimer);
+      try {
+        l.encoder?.close();
+      } catch {
+      }
+    }
+    if (p.ownVideo && p.video) p.video.srcObject = null;
+    if (p.audio) {
+      try {
+        p.audio.node.disconnect();
+        p.audio.sourceNode.disconnect();
+      } catch {
+      }
+      try {
+        p.audio.encoder.close();
+      } catch {
+      }
+      if (p.audio.ownElement) void p.audio.context.close().catch(() => {
+      });
+    }
+    for (const c of p.children.values()) {
+      try {
+        c.channel.close();
+      } catch {
+      }
+    }
+    this.streams.delete(id);
+    this.host.gossip.broadcast({ __ppType: END, id });
+    this.emit("streams", this.list());
+  }
+  /** The levels the source's children need, and so the ones it encodes. */
+  wantedLevels(p) {
+    let mask = 0;
+    for (const c of p.children.values()) mask |= c.mask;
+    return mask;
+  }
+  encodeTick(p, started) {
+    const video = p.video;
+    if (!video || video.readyState < 2) return;
+    const wanted = this.wantedLevels(p);
+    const VF = globalThis.VideoFrame;
+    const timestamp = Math.round((performance.now() - started) * 1e3);
+    for (const l of p.levels) {
+      if (!(wanted & 1 << l.level)) {
+        if (l.encoder) {
+          try {
+            l.encoder.close();
+          } catch {
+          }
+          l.encoder = null;
+        }
+        continue;
+      }
+      if (!l.encoder) {
+        this.openEncoder(p, l);
+        l.forceKey = true;
+      }
+      if (l.encoder.state !== "configured") continue;
+      l.tick++;
+      if (l.fps < p.opts.fps && l.tick % Math.round(p.opts.fps / l.fps) !== 0) continue;
+      if (l.encoder.encodeQueueSize > 2) {
+        p.stats.dropped++;
+        continue;
+      }
+      let frame;
+      try {
+        if (video.videoWidth === l.width && video.videoHeight === l.height) frame = new VF(video, { timestamp });
+        else {
+          if (!l.canvas) {
+            const C = globalThis.OffscreenCanvas;
+            l.canvas = C ? new C(l.width, l.height) : Object.assign(document.createElement("canvas"), { width: l.width, height: l.height });
+          }
+          l.canvas.getContext("2d").drawImage(video, 0, 0, l.width, l.height);
+          frame = new VF(l.canvas, { timestamp });
+        }
+      } catch {
+        continue;
+      }
+      const key = l.forceKey || now() - l.lastKeyAt >= KEY_INTERVAL_MS;
+      if (key) {
+        l.forceKey = false;
+        l.lastKeyAt = now();
+      }
+      try {
+        l.encoder.encode(frame, { keyFrame: key });
+      } catch {
+        l.forceKey = true;
+      } finally {
+        frame.close();
+      }
+    }
+  }
+  openEncoder(p, l) {
+    const Encoder = globalThis.VideoEncoder;
+    l.encoder = new Encoder({
+      output: (chunk) => {
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        const key = chunk.type === "key";
+        const fragments = makeFragments(key ? FLAG_KEY : 0, l.level, l.frame++, Date.now(), chunk.timestamp, bytes);
+        if (l.level === highestLevel(this.wantedLevels(p))) {
+          p.stats.frames++;
+        }
+        p.stats.bytes += bytes.length;
+        for (const child of p.children.values()) sendVideo(child, fragments, l.level, key, p.stats, true);
+      },
+      error: () => {
+        l.forceKey = true;
+        try {
+          l.encoder?.close();
+        } catch {
+        }
+        l.encoder = null;
+      }
+    });
+    l.encoder.configure({ codec: "vp8", width: l.width, height: l.height, bitrate: l.bitrate, framerate: l.fps, latencyMode: "realtime" });
+  }
+  async startAudioSend(p, source) {
+    const context = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: "interactive" });
+    if (context.state === "suspended") await context.resume().catch(() => {
+    });
+    let sourceNode;
+    let ownElement = true;
+    let channels = 1;
+    if (isTrack(source)) {
+      sourceNode = context.createMediaStreamSource(new MediaStream([source]));
+      channels = Math.min(2, source.getSettings?.().channelCount ?? 1) || 1;
+    } else {
+      sourceNode = context.createMediaElementSource(source);
+      sourceNode.connect(context.destination);
+      channels = 2;
+    }
+    let onPlanes = () => {
+    };
+    const node = await captureNode(context, channels, (planes) => onPlanes(planes));
+    sourceNode.connect(node);
+    const sink = context.createGain();
+    sink.gain.value = 0;
+    node.connect(sink).connect(context.destination);
+    const Encoder = globalThis.AudioEncoder;
+    const send = { context, node, sourceNode, channels, encoder: null, samples: 0, frame: 0, ownElement };
+    send.encoder = new Encoder({
+      output: (chunk) => {
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        const fragments = makeFragments(FLAG_AUDIO | FLAG_KEY, 0, send.frame++, Date.now(), chunk.timestamp, bytes);
+        p.audioStats.frames++;
+        p.audioStats.bytes += bytes.length;
+        for (const child of p.children.values()) sendAudio(child, fragments);
+      },
+      error: () => {
+      }
+    });
+    send.encoder.configure({ codec: "opus", sampleRate: AUDIO_RATE, numberOfChannels: channels, bitrate: channels > 1 ? 96e3 : 48e3 });
+    const AD = globalThis.AudioData;
+    const frame = new Float32Array(AUDIO_FRAME * channels);
+    let fill = 0;
+    onPlanes = (planes) => {
+      if (!p.children.size) {
+        fill = 0;
+        return;
+      }
+      const n = planes[0]?.length ?? 0;
+      let read = 0;
+      while (read < n) {
+        const take = Math.min(n - read, AUDIO_FRAME - fill);
+        for (let c = 0; c < channels; c++) frame.set(planes[Math.min(c, planes.length - 1)].subarray(read, read + take), c * AUDIO_FRAME + fill);
+        fill += take;
+        read += take;
+        if (fill < AUDIO_FRAME) break;
+        fill = 0;
+        const timestamp = Math.round(send.samples / AUDIO_RATE * 1e6);
+        send.samples += AUDIO_FRAME;
+        let audioData;
+        try {
+          audioData = new AD({ format: "f32-planar", sampleRate: AUDIO_RATE, numberOfFrames: AUDIO_FRAME, numberOfChannels: channels, timestamp, data: frame.slice() });
+        } catch {
+          continue;
+        }
+        try {
+          if (send.encoder.state === "configured") send.encoder.encode(audioData);
+        } finally {
+          audioData.close();
+        }
+      }
+    };
+    return send;
+  }
+  /** The source picks a parent for a joining viewer. */
+  pickParent(p, viewer, links, avoid) {
+    const me = this.host.mesh.getClientId() ?? "";
+    const t = now();
+    for (const [peerId, m] of p.members) if (t - m.seen > MEMBER_STALE_MS) p.members.delete(peerId);
+    const below = /* @__PURE__ */ new Set();
+    const subtree = (root) => {
+      for (const m of p.members.values()) if (m.parent === root && !below.has(m.peerId)) {
+        below.add(m.peerId);
+        subtree(m.peerId);
+      }
+    };
+    subtree(viewer);
+    const candidates = [{ peerId: me, depth: 0, children: p.children.size }];
+    for (const m of p.members.values()) {
+      if (m.peerId === viewer || below.has(m.peerId)) continue;
+      candidates.push({ peerId: m.peerId, depth: m.depth, children: m.children });
+    }
+    const free = candidates.filter((c) => c.children < p.opts.maxChildren && !avoid.includes(c.peerId));
+    const pool = free.length ? free : candidates.filter((c) => !avoid.includes(c.peerId));
+    pool.sort((a, b) => {
+      const la = links.includes(a.peerId) ? 0 : 1;
+      const lb = links.includes(b.peerId) ? 0 : 1;
+      return a.depth - b.depth || la - lb || a.children - b.children;
+    });
+    const chosen = pool[0] ?? candidates[0];
+    if (chosen.peerId !== me) {
+      const m = p.members.get(chosen.peerId);
+      if (m) m.children++;
+    }
+    p.members.set(viewer, { peerId: viewer, parent: chosen.peerId, depth: chosen.depth + 1, children: p.members.get(viewer)?.children ?? 0, links, seen: t });
+    return { parent: chosen.peerId, depth: chosen.depth + 1 };
+  }
+  // ---------------------------------------------------------------- viewer
+  /**
+   * Watch a stream. Video frames go to onFrame (draw them, then frame.close()); audio plays here. Call
+   * it from a click or a key press: browsers start sound only then.
+   */
+  watch(id, onFrame, options = {}) {
+    if (this.watching.has(id)) return;
+    const known = this.streams.get(id);
+    if (!known) throw new Error("No such stream in this room");
+    const { seen: _seen, ...info } = known;
+    if (info.video && !_MediaStreams.supported()) throw new Error("This browser has no WebCodecs: it cannot show video");
+    const quality = options.quality ?? "auto";
+    const level = info.video ? this.levelFor(info, quality === "auto" ? "high" : quality) : 0;
+    const w = {
+      id,
+      source: info.source,
+      info,
+      parent: null,
+      depth: 0,
+      upstream: null,
+      children: /* @__PURE__ */ new Map(),
+      decoder: null,
+      onFrame,
+      rx: /* @__PURE__ */ new Map(),
+      level,
+      target: level,
+      quality,
+      sentMask: -1,
+      lastKeyRequest: 0,
+      lastData: now(),
+      joining: false,
+      lostAt: null,
+      avoid: /* @__PURE__ */ new Set(),
+      stats: new Counter(),
+      audioStats: new Counter(),
+      audio: null,
+      muted: !!options.muted,
+      badWindows: 0,
+      goodWindows: 0,
+      lastDownAt: 0,
+      lastWindow: { frames: 0, dropped: 0 },
+      watchdog: null,
+      reportTimer: null,
+      stopped: false
+    };
+    if (info.video) {
+      const Decoder = globalThis.VideoDecoder;
+      w.decoder = new Decoder({
+        output: (frame) => {
+          if (w.lostAt != null) {
+            w.stats.lastRecoveryMs = now() - w.lostAt;
+            w.stats.recoveries++;
+            w.lostAt = null;
+          }
+          if (!w.onFrame) {
+            frame.close();
+            return;
+          }
+          try {
+            w.onFrame(frame);
+          } catch {
+            try {
+              frame.close();
+            } catch {
+            }
+          }
+        },
+        error: () => {
+          this.levelRx(w, w.level).needKey = true;
+          this.resetDecoder(w);
+        }
+      });
+      w.decoder.configure({ codec: "vp8", optimizeForLatency: true });
+    }
+    if (info.audio && _MediaStreams.audioSupported()) w.audio = this.startAudioReceive(w);
+    this.watching.set(id, w);
+    w.watchdog = setInterval(() => {
+      if (w.stopped || w.joining) return;
+      if (now() - w.lastData > PARENT_SILENT_MS) this.lostParent(w, "silent");
+    }, 1e3);
+    w.reportTimer = setInterval(() => this.report(w), REPORT_MS);
+    void this.join(w);
+  }
+  unwatch(id) {
+    const w = this.watching.get(id);
+    if (!w) return;
+    w.stopped = true;
+    this.watching.delete(id);
+    if (w.watchdog) clearInterval(w.watchdog);
+    if (w.reportTimer) clearInterval(w.reportTimer);
+    try {
+      w.upstream?.close();
+    } catch {
+    }
+    for (const c of w.children.values()) {
+      try {
+        c.channel.close();
+      } catch {
+      }
+    }
+    try {
+      w.decoder?.close();
+    } catch {
+    }
+    if (w.audio) {
+      try {
+        w.audio.decoder?.close();
+      } catch {
+      }
+      void w.audio.context.close().catch(() => {
+      });
+    }
+  }
+  /** Auto, or one level: high, medium or low (the nearest the stream has). */
+  setQuality(id, quality) {
+    const w = this.watching.get(id);
+    if (!w || !w.info.video) return;
+    w.quality = quality;
+    w.badWindows = 0;
+    w.goodWindows = 0;
+    this.switchTo(w, this.levelFor(w.info, quality === "auto" ? LEVEL_NAMES[w.level] : quality));
+  }
+  setMuted(id, muted) {
+    const w = this.watching.get(id);
+    if (!w) return;
+    w.muted = muted;
+    if (w.audio) w.audio.gain.gain.value = muted ? 0 : 1;
+    if (!muted) void w.audio?.context.resume().catch(() => {
+    });
+  }
+  /** The level nearest a quality that the stream has: the highest at or below it, else its lowest. */
+  levelFor(info, quality) {
+    const have = info.levels.map((l) => l.level).sort((a, b) => a - b);
+    if (!have.length) return 0;
+    const want = QUALITY_LEVEL[quality];
+    const below = have.filter((l) => l <= want);
+    return below.length ? below[below.length - 1] : have[0];
+  }
+  /** The stream's next level down or up from this one, or null at the end. */
+  stepLevel(info, level, by) {
+    const have = info.levels.map((l) => l.level).sort((a, b) => a - b);
+    const i = have.indexOf(level) + by;
+    return i >= 0 && i < have.length && have.indexOf(level) >= 0 ? have[i] : null;
+  }
+  /** The levels this peer needs from its parent: the one it shows, one it is switching to, its children's. */
+  neededMask(w) {
+    if (!w.info.video) return 0;
+    let mask = 1 << w.level | 1 << w.target;
+    for (const c of w.children.values()) mask |= c.mask;
+    return mask;
+  }
+  sendWanted(w, force = false) {
+    const mask = this.neededMask(w);
+    if (!force && mask === w.sentMask) return;
+    if (!w.upstream || w.upstream.readyState !== "open") return;
+    try {
+      w.upstream.send(new Uint8Array([LEVELS_WANTED, mask]));
+      w.sentMask = mask;
+    } catch {
+    }
+  }
+  switchTo(w, level) {
+    if (level === w.target) return;
+    w.target = level;
+    const rx = this.levelRx(w, level);
+    rx.needKey = true;
+    rx.frames.clear();
+    this.sendWanted(w);
+    this.requestKey(w, level, true);
+  }
+  levelRx(w, level) {
+    let rx = w.rx.get(level);
+    if (!rx) {
+      rx = { frames: /* @__PURE__ */ new Map(), lastFrame: -1, needKey: true };
+      w.rx.set(level, rx);
+    }
+    return rx;
+  }
+  resetDecoder(w) {
+    try {
+      w.decoder.reset();
+      w.decoder.configure({ codec: "vp8", optimizeForLatency: true });
+    } catch {
+    }
+  }
+  startAudioReceive(w) {
+    const context = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: "interactive" });
+    const gain = context.createGain();
+    gain.gain.value = w.muted ? 0 : 1;
+    gain.connect(context.destination);
+    const audio = { context, node: null, play: null, gain, decoder: null, lastFrame: -1, ready: Promise.resolve() };
+    audio.ready = playNode(context).then(({ node, play }) => {
+      audio.node = node;
+      audio.play = play;
+      node.connect(gain);
+    }).catch(() => {
+    });
+    void context.resume().catch(() => {
+    });
+    const Decoder = globalThis.AudioDecoder;
+    audio.decoder = new Decoder({
+      output: (data) => {
+        if (w.lostAt != null && !w.info.video) {
+          w.stats.lastRecoveryMs = now() - w.lostAt;
+          w.stats.recoveries++;
+          w.lostAt = null;
+        }
+        try {
+          if (!audio.play) return;
+          const planes = [];
+          for (let c = 0; c < data.numberOfChannels; c++) {
+            const plane = new Float32Array(data.numberOfFrames);
+            data.copyTo(plane, { planeIndex: c, format: "f32-planar" });
+            planes.push(plane);
+          }
+          audio.play(planes);
+        } finally {
+          data.close();
+        }
+      },
+      error: () => {
+      }
+    });
+    audio.decoder.configure({ codec: "opus", sampleRate: AUDIO_RATE, numberOfChannels: 2 });
+    return audio;
+  }
+  async join(w) {
+    if (w.stopped || w.joining) return;
+    w.joining = true;
+    try {
+      const attach = await this.ask(w);
+      if (w.stopped) return;
+      if (!attach) {
+        w.lastData = now();
+        return;
+      }
+      const parent = attach.parent;
+      const me = this.host.mesh.getClientId() ?? "";
+      if (parent === me) return;
+      if (!this.host.mesh.getConnectedPeers().includes(parent)) {
+        this.host.connectToPeer(parent);
+        const until = now() + LINK_WAIT_MS;
+        while (!this.host.mesh.getConnectedPeers().includes(parent) && now() < until && !w.stopped) await sleep(150);
+      }
+      const channel = this.host.mesh.openSideChannel(parent, channelName(w.id), { ordered: false, maxPacketLifeTime: FRAGMENT_LIFETIME_MS });
+      if (!channel) {
+        w.avoid.add(parent);
+        w.lastData = now() - PARENT_SILENT_MS;
+        return;
+      }
+      const opened = await waitOpen(channel, CHANNEL_OPEN_MS);
+      if (!opened || w.stopped) {
+        try {
+          channel.close();
+        } catch {
+        }
+        w.avoid.add(parent);
+        w.lastData = now() - PARENT_SILENT_MS;
+        return;
+      }
+      try {
+        w.upstream?.close();
+      } catch {
+      }
+      w.upstream = channel;
+      w.parent = parent;
+      w.depth = attach.depth;
+      for (const rx of w.rx.values()) {
+        rx.needKey = true;
+        rx.frames.clear();
+      }
+      w.lastData = now();
+      w.avoid.clear();
+      channel.onmessage = (event) => this.onFragment(w, event.data);
+      channel.onclose = () => {
+        if (w.upstream === channel) this.lostParent(w, "closed");
+      };
+      this.sendWanted(w, true);
+      if (w.info.video) this.requestKey(w, w.target, true);
+      this.report(w);
+    } finally {
+      w.joining = false;
+    }
+  }
+  /** Ask the source where to attach; null when it does not answer. */
+  ask(w) {
+    return new Promise((resolve) => {
+      const nonce = randomId();
+      const done = (value) => {
+        clearTimeout(timer);
+        this.pendingAttach.delete(nonce);
+        resolve(value);
+      };
+      const timer = setTimeout(() => done(null), 5e3);
+      this.pendingAttach.set(nonce, done);
+      this.host.gossip.sendDirect(w.source, { __ppType: JOIN, id: w.id, nonce, links: this.host.mesh.getConnectedPeers(), avoid: [...w.avoid] });
+    });
+  }
+  lostParent(w, _why) {
+    if (w.stopped || w.joining) return;
+    if (w.lostAt == null) w.lostAt = now();
+    if (w.parent) w.avoid.add(w.parent);
+    const old = w.upstream;
+    w.upstream = null;
+    w.parent = null;
+    w.sentMask = -1;
+    if (old) {
+      old.onclose = null;
+      try {
+        old.close();
+      } catch {
+      }
+    }
+    void this.join(w);
+  }
+  onFragment(w, data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength < HEADER) return;
+    const arrived = performance.now();
+    w.lastData = now();
+    const view = new DataView(data);
+    if (view.getUint8(0) !== 80 || view.getUint8(1) !== 77 || view.getUint8(2) !== 2) return;
+    const flags = view.getUint8(3);
+    const level = view.getUint8(4);
+    const frameNo = view.getUint32(6);
+    const index = view.getUint16(10);
+    const count = view.getUint16(12);
+    const capturedAt = view.getFloat64(14);
+    const ts = view.getFloat64(22);
+    const audio = (flags & FLAG_AUDIO) !== 0;
+    const key = (flags & FLAG_KEY) !== 0;
+    if (w.children.size) {
+      const frag = new Uint8Array(data);
+      for (const child of w.children.values()) {
+        if (audio) sendAudio(child, [frag]);
+        else sendVideo(child, [frag], level, key, w.stats, index === 0);
+      }
+      w.stats.forwardSum += performance.now() - arrived;
+      w.stats.forwardCount++;
+    }
+    if (audio) {
+      this.onAudioFragment(w, count, ts, capturedAt, new Uint8Array(data, HEADER), data.byteLength, frameNo);
+      return;
+    }
+    if (level !== w.level && level !== w.target) return;
+    const counted = level === w.level;
+    if (counted) w.stats.bytes += data.byteLength;
+    const rx = this.levelRx(w, level);
+    let entry = rx.frames.get(frameNo);
+    if (!entry) {
+      entry = { got: 0, count, parts: new Array(count), key, capturedAt, ts };
+      rx.frames.set(frameNo, entry);
+    }
+    if (!entry.parts[index]) {
+      entry.parts[index] = new Uint8Array(data, HEADER);
+      entry.got++;
+    }
+    if (entry.got < entry.count) {
+      for (const n of rx.frames.keys()) if (n < frameNo - 3) {
+        rx.frames.delete(n);
+        if (counted) w.stats.dropped++;
+        if (!rx.needKey) {
+          rx.needKey = true;
+          this.requestKey(w, level);
+        }
+      }
+      return;
+    }
+    rx.frames.delete(frameNo);
+    for (const n of rx.frames.keys()) if (n < frameNo) {
+      rx.frames.delete(n);
+      if (counted) w.stats.dropped++;
+      rx.needKey = true;
+    }
+    if (frameNo <= rx.lastFrame) return;
+    if (frameNo !== rx.lastFrame + 1 && !entry.key) rx.needKey = true;
+    if (rx.needKey && !entry.key) {
+      this.requestKey(w, level);
+      if (counted) w.stats.dropped++;
+      return;
+    }
+    rx.needKey = false;
+    rx.lastFrame = frameNo;
+    if (level === w.target && level !== w.level) {
+      w.level = level;
+      for (const [l, other] of w.rx) if (l !== level) {
+        other.frames.clear();
+        other.needKey = true;
+      }
+      this.resetDecoder(w);
+      this.sendWanted(w);
+    }
+    if (level !== w.level) return;
+    const bytes = joinParts(entry.parts);
+    const Chunk = globalThis.EncodedVideoChunk;
+    try {
+      w.decoder.decode(new Chunk({ type: entry.key ? "key" : "delta", timestamp: ts, data: bytes }));
+    } catch {
+      rx.needKey = true;
+      this.resetDecoder(w);
+      return;
+    }
+    w.stats.frames++;
+    w.stats.totalFrames++;
+    const offset = this.offsets.get(w.source);
+    if (offset != null) {
+      w.stats.delaySum += Date.now() + offset - entry.capturedAt;
+      w.stats.delayCount++;
+    }
+  }
+  onAudioFragment(w, count, ts, capturedAt, part, size, frameNo) {
+    w.audioStats.bytes += size;
+    const audio = w.audio;
+    if (!audio || count !== 1 || !audio.play) return;
+    if (frameNo <= audio.lastFrame && audio.lastFrame - frameNo < 1e3) return;
+    audio.lastFrame = frameNo;
+    w.audioStats.frames++;
+    const offset = this.offsets.get(w.source);
+    if (offset != null) {
+      w.audioStats.delaySum += Date.now() + offset - capturedAt;
+      w.audioStats.delayCount++;
+    }
+    const Chunk = globalThis.EncodedAudioChunk;
+    try {
+      if (audio.decoder.state === "configured") audio.decoder.decode(new Chunk({ type: "key", timestamp: ts, data: part.slice() }));
+    } catch {
+    }
+  }
+  requestKey(w, level, force = false) {
+    if (!w.upstream || w.upstream.readyState !== "open") return;
+    if (!force && now() - w.lastKeyRequest < KEY_REQUEST_MIN_MS) return;
+    w.lastKeyRequest = now();
+    w.stats.keyRequests++;
+    try {
+      w.upstream.send(new Uint8Array([KEY_REQUEST, level]));
+    } catch {
+    }
+  }
+  report(w) {
+    if (!w.parent || w.stopped) return;
+    this.host.gossip.sendDirect(w.source, { __ppType: REPORT, id: w.id, parent: w.parent, depth: w.depth, children: w.children.size, links: this.host.mesh.getConnectedPeers() });
+  }
+  /** Auto quality, once a second: down after losses, up after a clean stretch. */
+  adapt(w) {
+    if (!w.info.video || w.quality !== "auto" || !w.parent || w.target !== w.level) return;
+    const frames = w.stats.totalFrames - w.lastWindow.frames;
+    const dropped = w.stats.dropped - w.lastWindow.dropped;
+    w.lastWindow = { frames: w.stats.totalFrames, dropped: w.stats.dropped };
+    const expected = w.info.levels.find((l) => l.level === w.level)?.fps ?? w.info.fps;
+    const lossy = dropped / Math.max(1, frames + dropped) > 0.08 || expected > 0 && frames < expected * 0.5;
+    if (lossy) {
+      w.badWindows++;
+      w.goodWindows = 0;
+    } else {
+      w.goodWindows++;
+      w.badWindows = 0;
+    }
+    const down = this.stepLevel(w.info, w.level, -1);
+    const up = this.stepLevel(w.info, w.level, 1);
+    if (w.badWindows >= 2 && down != null) {
+      w.badWindows = 0;
+      w.lastDownAt = now();
+      this.switchTo(w, down);
+    } else if (w.goodWindows >= 8 && up != null && now() - w.lastDownAt > 15e3) {
+      w.goodWindows = 0;
+      this.switchTo(w, up);
+    }
+  }
+  // ---------------------------------------------------------------- both
+  /** A child opened a side channel to this peer: feed it, if this peer has the stream. */
+  onSideChannel(peerId, name, channel) {
+    if (!name.startsWith("m:")) return;
+    const id = name.slice(2);
+    const p = this.published.get(id);
+    const w = this.watching.get(id);
+    const children = p?.children ?? w?.children;
+    if (!children || w && w.parent === peerId) {
+      try {
+        channel.close();
+      } catch {
+      }
+      return;
+    }
+    const child = { peerId, channel, mask: 0, waiting: /* @__PURE__ */ new Set() };
+    const drop = () => {
+      if (children.get(peerId)?.channel === channel) {
+        children.delete(peerId);
+        if (w) this.sendWanted(w);
+      }
+    };
+    channel.onclose = drop;
+    channel.onerror = drop;
+    channel.onmessage = (event) => {
+      const data = event.data;
+      if (!(data instanceof ArrayBuffer) || data.byteLength !== 2) return;
+      const [type, value] = new Uint8Array(data);
+      if (type === KEY_REQUEST) {
+        child.waiting.add(value);
+        this.upstreamKey(id, value);
+      } else if (type === LEVELS_WANTED) {
+        const added = value & ~child.mask;
+        child.mask = value;
+        for (let l = 0; l < 3; l++) if (added & 1 << l) {
+          child.waiting.add(l);
+          this.upstreamKey(id, l);
+        }
+        if (w) this.sendWanted(w);
+      }
+    };
+    const old = children.get(peerId);
+    if (old && old.channel !== channel) {
+      old.channel.onclose = null;
+      try {
+        old.channel.close();
+      } catch {
+      }
+    }
+    children.set(peerId, child);
+  }
+  /** A key frame of a level for a child: the source makes one, a viewer asks its own parent. */
+  upstreamKey(id, level) {
+    const p = this.published.get(id);
+    if (p) {
+      p.stats.keyRequests++;
+      const l = p.levels.find((x) => x.level === level);
+      if (!l) return;
+      const wait = KEY_REQUEST_MIN_MS - (now() - l.lastKeyAt);
+      if (wait <= 0) l.forceKey = true;
+      else if (!l.keyTimer) l.keyTimer = setTimeout(() => {
+        l.keyTimer = null;
+        l.forceKey = true;
+      }, wait);
+      return;
+    }
+    const w = this.watching.get(id);
+    if (w) this.requestKey(w, level);
+  }
+  onPeerGone(peerId) {
+    for (const p of this.published.values()) {
+      p.children.delete(peerId);
+      p.members.delete(peerId);
+    }
+    for (const w of this.watching.values()) {
+      if (w.children.delete(peerId)) this.sendWanted(w);
+      if (w.parent === peerId) this.lostParent(w, "disconnected");
+    }
+  }
+  onControl(from, data) {
+    if (!from || !data || typeof data !== "object" || typeof data.__ppType !== "string" || !data.__ppType.startsWith(MEDIA_PAYLOAD_PREFIX)) return;
+    const t = now();
+    switch (data.__ppType) {
+      case ANNOUNCE: {
+        if (typeof data.id !== "string") return;
+        const known = this.streams.has(data.id);
+        const levels = Array.isArray(data.levels) ? data.levels.slice(0, 3).map((l) => ({ level: Math.max(0, Math.min(2, Number(l?.level) || 0)), width: Number(l?.width) || 0, height: Number(l?.height) || 0, fps: Number(l?.fps) || 0, kbps: Number(l?.kbps) || 0 })) : [];
+        const top = levels[levels.length - 1];
+        this.streams.set(data.id, {
+          id: data.id,
+          source: from,
+          name: String(data.name ?? "Camera").slice(0, 80),
+          video: data.video !== false && levels.length > 0,
+          audio: data.audio === true,
+          levels,
+          width: top?.width ?? 0,
+          height: top?.height ?? 0,
+          fps: top?.fps ?? 0,
+          live: true,
+          seen: t
+        });
+        if (!known) this.emit("streams", this.list());
+        return;
+      }
+      case END: {
+        if (this.streams.get(data.id)?.source !== from) return;
+        this.streams.delete(data.id);
+        this.unwatch(data.id);
+        this.emit("streams", this.list());
+        return;
+      }
+      case JOIN: {
+        const p = this.published.get(data.id);
+        if (!p || typeof data.nonce !== "string") return;
+        const links = Array.isArray(data.links) ? data.links.map(String) : [];
+        const avoid = Array.isArray(data.avoid) ? data.avoid.map(String) : [];
+        const { parent, depth } = this.pickParent(p, from, links, avoid);
+        this.host.gossip.sendDirect(from, { __ppType: ATTACH, id: p.id, nonce: data.nonce, parent, depth });
+        return;
+      }
+      case ATTACH: {
+        const done = this.pendingAttach.get(data.nonce);
+        if (done && typeof data.parent === "string") done({ parent: data.parent, depth: Number(data.depth) || 1 });
+        return;
+      }
+      case REPORT: {
+        const p = this.published.get(data.id);
+        if (!p || typeof data.parent !== "string") return;
+        p.members.set(from, { peerId: from, parent: data.parent, depth: Number(data.depth) || 1, children: Number(data.children) || 0, links: Array.isArray(data.links) ? data.links.map(String) : [], seen: t });
+        return;
+      }
+      case PING: {
+        this.host.gossip.sendDirect(from, { __ppType: PONG, t0: data.t0, t1: Date.now() });
+        return;
+      }
+      case PONG: {
+        const t0 = Number(data.t0);
+        const t1 = Number(data.t1);
+        const t3 = Date.now();
+        if (!Number.isFinite(t0) || !Number.isFinite(t1) || t3 - t0 > 2e3) return;
+        const offset = t1 - (t0 + t3) / 2;
+        const rtt = t3 - t0;
+        const best = this.offsetSamples.get(from);
+        if (!best || rtt <= best.rtt * 1.2 || t3 - best.at > 6e4) {
+          this.offsetSamples.set(from, { rtt, offset, at: t3 });
+          this.offsets.set(from, offset);
+        }
+        return;
+      }
+    }
+  }
+  pingSources() {
+    const sources = new Set([...this.watching.values()].map((w) => w.source));
+    for (const s of sources) this.host.gossip.sendDirect(s, { __ppType: PING, t0: Date.now() });
+  }
+  tick() {
+    const t = now();
+    for (const p of this.published.values()) {
+      p.stats.roll(t);
+      p.audioStats.roll(t);
+    }
+    for (const w of this.watching.values()) {
+      w.stats.roll(t);
+      w.audioStats.roll(t);
+      this.adapt(w);
+    }
+    let changed = false;
+    for (const [id, s] of this.streams) {
+      if (this.published.has(id)) {
+        s.seen = t;
+        continue;
+      }
+      if (t - s.seen > ANNOUNCE_STALE_MS * 2) {
+        this.streams.delete(id);
+        this.unwatch(id);
+        changed = true;
+      }
+    }
+    if (changed) this.emit("streams", this.list());
+    if (this.published.size || this.watching.size) this.emit("stats", this.stats());
+  }
+  destroy() {
+    for (const id of [...this.published.keys()]) this.unpublish(id);
+    for (const id of [...this.watching.keys()]) this.unwatch(id);
+    for (const timer of this.timers) clearInterval(timer);
+    this.listeners.clear();
+  }
+  emit(event, ...args) {
+    for (const handler of this.listeners.get(event) ?? []) {
+      try {
+        handler(...args);
+      } catch {
+      }
+    }
+  }
+};
+function isTrack(value) {
+  return typeof MediaStreamTrack !== "undefined" && value instanceof MediaStreamTrack;
+}
+function announced(info) {
+  return { id: info.id, name: info.name, video: info.video, audio: info.audio, levels: info.levels };
+}
+function levelsIn(mask) {
+  return LEVEL_NAMES.filter((_, i) => mask & 1 << i);
+}
+function highestLevel(mask) {
+  for (let l = 2; l >= 0; l--) if (mask & 1 << l) return l;
+  return -1;
+}
+function joinParts(parts) {
+  const size = parts.reduce((n, p) => n + p.length, 0);
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) {
+    bytes.set(p, at);
+    at += p.length;
+  }
+  return bytes;
+}
+function makeFragments(flags, level, frameNo, capturedAt, ts, bytes) {
+  const count = Math.max(1, Math.ceil(bytes.length / FRAGMENT));
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const slice = bytes.subarray(i * FRAGMENT, Math.min(bytes.length, (i + 1) * FRAGMENT));
+    const frag = new Uint8Array(HEADER + slice.length);
+    const view = new DataView(frag.buffer);
+    view.setUint8(0, 80);
+    view.setUint8(1, 77);
+    view.setUint8(2, 2);
+    view.setUint8(3, flags);
+    view.setUint8(4, level);
+    view.setUint8(5, 0);
+    view.setUint32(6, frameNo >>> 0);
+    view.setUint16(10, i);
+    view.setUint16(12, count);
+    view.setFloat64(14, capturedAt);
+    view.setFloat64(22, ts);
+    frag.set(slice, HEADER);
+    out.push(frag);
+  }
+  return out;
+}
+function sendVideo(child, fragments, level, key, stats, frameStart) {
+  if (!(child.mask & 1 << level)) return;
+  const ch = child.channel;
+  if (ch.readyState !== "open") return;
+  if (frameStart) {
+    if (ch.bufferedAmount > CHILD_BACKLOG_BYTES) {
+      child.waiting.add(level);
+      stats.dropped++;
+      return;
+    }
+    if (child.waiting.has(level) && !key) return;
+    if (key) child.waiting.delete(level);
+  } else if (child.waiting.has(level)) return;
+  for (const f of fragments) {
+    try {
+      ch.send(f);
+    } catch {
+      return;
+    }
+  }
+}
+function sendAudio(child, fragments) {
+  const ch = child.channel;
+  if (ch.readyState !== "open" || ch.bufferedAmount > CHILD_BACKLOG_BYTES * 2) return;
+  for (const f of fragments) {
+    try {
+      ch.send(f);
+    } catch {
+      return;
+    }
+  }
+}
+function waitOpen(channel, ms) {
+  if (channel.readyState === "open") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    channel.addEventListener("open", () => {
+      clearTimeout(timer);
+      resolve(true);
+    }, { once: true });
+    channel.addEventListener("close", () => {
+      clearTimeout(timer);
+      resolve(false);
+    }, { once: true });
+  });
+}
+var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function workerInterval(fn, ms) {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${Math.max(1, ms)})`], { type: "text/javascript" }));
+    const worker = new Worker(url);
+    worker.onmessage = () => fn();
+    return () => {
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    };
+  } catch {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
+}
+
+// src/files.ts
+var FILES_PAYLOAD_PREFIX = "pp-files-";
+var ANNOUNCE2 = "pp-files-have";
+var GONE = "pp-files-gone";
+var PIECE = 256 * 1024;
+var FRAME = 48 * 1024;
+var ANNOUNCE_MS2 = 5e3;
+var HOLDER_STALE_MS = 16e3;
+var LINK_WAIT_MS2 = 8e3;
+var CHANNEL_OPEN_MS2 = 6e3;
+var PER_HOLDER = 4;
+var MAX_SOURCES = 4;
+var PIECE_TIMEOUT_MS = 2e4;
+var SOURCE_SILENT_MS = 4e3;
+var SEND_HIGH = 2 * 1024 * 1024;
+var MAX_NAME = 200;
+var FRAME_HEADER = 14;
+var now2 = () => Date.now();
+async function sha256Hex2(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function manifestBytes(m) {
+  return new TextEncoder().encode(JSON.stringify({ v: 1, name: m.name, size: m.size, type: m.type, piece: m.piece, hashes: m.hashes }));
+}
+var FileShares = class {
+  constructor(host) {
+    this.host = host;
+    this.held = /* @__PURE__ */ new Map();
+    this.known = /* @__PURE__ */ new Map();
+    this.active = /* @__PURE__ */ new Map();
+    this.listeners = /* @__PURE__ */ new Map();
+    this.openingSources = /* @__PURE__ */ new Map();
+    host.gossip.on("messageReceived", ({ message, local }) => {
+      if (!local) this.onControl(message?.sender, message?.data);
+    });
+    host.mesh.on("peer:sidechannel", ({ peerId, name, channel }) => this.onSideChannel(peerId, name, channel));
+    host.mesh.on("peer:disconnected", (peerId) => this.onPeerGone(peerId));
+    this.timer = setInterval(() => this.tick(), 1e3);
+  }
+  on(event, handler) {
+    const set = this.listeners.get(event) ?? /* @__PURE__ */ new Set();
+    set.add(handler);
+    this.listeners.set(event, set);
+  }
+  off(event, handler) {
+    this.listeners.get(event)?.delete(handler);
+  }
+  /** The files in the room: announced by someone in the last few seconds, or this peer's own. */
+  list() {
+    const t = now2();
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const h of this.held.values()) {
+      const holders = this.liveHolders(h.id, t);
+      out.push({ id: h.id, name: h.manifest.name, size: h.manifest.size, type: h.manifest.type, holders, mine: true });
+      seen.add(h.id);
+    }
+    for (const [id, k] of this.known) {
+      if (seen.has(id)) continue;
+      const holders = this.liveHolders(id, t);
+      if (!holders.length) continue;
+      out.push({ id, name: k.name, size: k.size, type: k.type, holders, mine: false });
+    }
+    return out;
+  }
+  downloads() {
+    return [...this.active.values()].map((a) => ({ ...a.info, sources: [...a.sources.keys()] }));
+  }
+  /** Share a file with the room. Resolves to its ID once it is hashed (a few seconds for a large one). */
+  async share(file, name) {
+    const fileName = String(name ?? file.name ?? "file").slice(0, MAX_NAME);
+    const hashes = [];
+    for (let at = 0; at < file.size || file.size === 0 && hashes.length === 0; at += PIECE) {
+      hashes.push(await sha256Hex2(await file.slice(at, at + PIECE).arrayBuffer()));
+      if (file.size === 0) break;
+    }
+    const manifest = { v: 1, name: fileName, size: file.size, type: file.type || "application/octet-stream", piece: PIECE, hashes };
+    const id = await sha256Hex2(manifestBytes(manifest));
+    this.hold(id, manifest, file);
+    return id;
+  }
+  /** Stop sharing a file (this peer no longer announces or serves it). */
+  unshare(id) {
+    const h = this.held.get(id);
+    if (!h) return;
+    this.held.delete(id);
+    if (h.announced) clearInterval(h.announced);
+    this.host.gossip.broadcast({ __ppType: GONE, id });
+    this.emit("files", this.list());
+  }
+  /** The file, from this peer if it has it, else downloaded from the room's holders. */
+  download(id) {
+    const h = this.held.get(id);
+    if (h) return Promise.resolve(h.blob);
+    const existing = this.active.get(id);
+    if (existing) return new Promise((resolve, reject) => {
+      const done = existing.done;
+      const fail = existing.fail;
+      existing.done = (b) => {
+        done(b);
+        resolve(b);
+      };
+      existing.fail = (e) => {
+        fail(e);
+        reject(e);
+      };
+    });
+    const k = this.known.get(id);
+    return new Promise((resolve, reject) => {
+      const a = {
+        id,
+        manifest: null,
+        pieces: [],
+        partial: /* @__PURE__ */ new Map(),
+        asked: /* @__PURE__ */ new Map(),
+        sources: /* @__PURE__ */ new Map(),
+        tried: /* @__PURE__ */ new Set(),
+        info: { id, name: k?.name ?? "file", size: k?.size ?? 0, received: 0, sources: [], state: "starting", rate: 0 },
+        done: resolve,
+        fail: reject,
+        timer: null,
+        rateWindow: [],
+        manifestFrom: null,
+        idle: 0
+      };
+      this.active.set(id, a);
+      a.timer = setInterval(() => this.pump(a), 500);
+      this.pump(a);
+      this.progress();
+    });
+  }
+  /** Give up a download. */
+  cancel(id) {
+    const a = this.active.get(id);
+    if (!a) return;
+    this.finish(a, new Error("Cancelled"));
+  }
+  hold(id, manifest, blob) {
+    if (this.held.has(id)) return;
+    const h = { id, manifest, blob, announced: null };
+    const announce = () => this.host.gossip.broadcast({ __ppType: ANNOUNCE2, id, name: manifest.name, size: manifest.size, type: manifest.type });
+    announce();
+    h.announced = setInterval(announce, ANNOUNCE_MS2);
+    this.held.set(id, h);
+    this.emit("files", this.list());
+  }
+  liveHolders(id, t) {
+    const me = this.host.mesh.getClientId() ?? "";
+    const holders = [...(this.known.get(id)?.holders ?? /* @__PURE__ */ new Map()).entries()].filter(([, seen]) => t - seen < HOLDER_STALE_MS).map(([p]) => p);
+    if (this.held.has(id) && me && !holders.includes(me)) holders.unshift(me);
+    return holders;
+  }
+  // ---------------------------------------------------------------- downloading
+  /** Keep a download moving: sources up to MAX_SOURCES, the manifest, then pieces, a few per source. */
+  pump(a) {
+    if (!this.active.has(a.id)) return;
+    const t = now2();
+    const me = this.host.mesh.getClientId() ?? "";
+    const holders = this.liveHolders(a.id, t).filter((p) => p !== me);
+    const linked = new Set(this.host.mesh.getConnectedPeers());
+    const fresh = holders.filter((p) => !a.sources.has(p) && !a.tried.has(p)).sort((x, y) => (linked.has(x) ? 0 : 1) - (linked.has(y) ? 0 : 1));
+    for (const p of fresh) {
+      if (a.sources.size + this.opening(a) >= MAX_SOURCES) break;
+      void this.addSource(a, p);
+    }
+    if (!a.sources.size && !this.opening(a) && fresh.length === 0 && holders.every((p) => a.tried.has(p))) a.tried.clear();
+    if (!a.manifest) {
+      const s = [...a.sources.values()].find((x) => !x.failed && x.channel.readyState === "open");
+      if (s && (!a.manifestFrom || !a.sources.has(a.manifestFrom))) {
+        a.manifestFrom = s.peerId;
+        try {
+          s.channel.send(JSON.stringify({ t: "manifest" }));
+        } catch {
+        }
+      }
+      return;
+    }
+    for (const src of [...a.sources.values()]) if (src.inFlight.size && t - src.lastByte > SOURCE_SILENT_MS) this.dropSource(a, src);
+    for (const [i, ask] of a.asked) if (t - ask.at > PIECE_TIMEOUT_MS) {
+      a.asked.delete(i);
+      a.sources.get(ask.peerId)?.inFlight.delete(i);
+      a.partial.delete(i);
+    }
+    const missing = [];
+    for (let i = 0; i < a.pieces.length; i++) if (!a.pieces[i] && !a.asked.has(i)) missing.push(i);
+    for (const s of a.sources.values()) {
+      if (s.failed || s.channel.readyState !== "open") continue;
+      if (!s.inFlight.size) s.lastByte = t;
+      while (s.inFlight.size < PER_HOLDER && missing.length) {
+        const i = missing.shift();
+        s.inFlight.add(i);
+        a.asked.set(i, { peerId: s.peerId, at: t });
+        try {
+          s.channel.send(JSON.stringify({ t: "piece", i }));
+        } catch {
+          s.inFlight.delete(i);
+          a.asked.delete(i);
+          break;
+        }
+      }
+    }
+  }
+  opening(a) {
+    return this.openingSources.get(a.id)?.size ?? 0;
+  }
+  async addSource(a, peerId) {
+    let set = this.openingSources.get(a.id);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      this.openingSources.set(a.id, set);
+    }
+    if (set.has(peerId)) return;
+    set.add(peerId);
+    a.tried.add(peerId);
+    try {
+      if (!this.host.mesh.getConnectedPeers().includes(peerId)) {
+        this.host.connectToPeer(peerId);
+        const until = now2() + LINK_WAIT_MS2;
+        while (!this.host.mesh.getConnectedPeers().includes(peerId) && now2() < until && this.active.has(a.id)) await sleep2(150);
+      }
+      const channel = this.host.mesh.openSideChannel(peerId, `f:${a.id}`, { reliable: true });
+      if (!channel) return;
+      channel.binaryType = "arraybuffer";
+      if (!await waitOpen2(channel, CHANNEL_OPEN_MS2) || !this.active.has(a.id)) {
+        try {
+          channel.close();
+        } catch {
+        }
+        return;
+      }
+      const s = { peerId, channel, inFlight: /* @__PURE__ */ new Set(), failed: false, lastByte: now2() };
+      a.sources.set(peerId, s);
+      channel.onmessage = (event) => void this.onReply(a, s, event.data);
+      channel.onclose = () => this.dropSource(a, s);
+      if (a.info.state === "starting") a.info.state = "downloading";
+      this.pump(a);
+    } finally {
+      set.delete(peerId);
+    }
+  }
+  dropSource(a, s) {
+    if (a.sources.get(s.peerId) !== s) return;
+    a.sources.delete(s.peerId);
+    for (const i of s.inFlight) {
+      a.asked.delete(i);
+      a.partial.delete(i);
+    }
+    s.inFlight.clear();
+    if (a.manifestFrom === s.peerId) a.manifestFrom = null;
+    try {
+      s.channel.close();
+    } catch {
+    }
+    this.pump(a);
+  }
+  async onReply(a, s, data) {
+    if (!this.active.has(a.id)) return;
+    if (typeof data === "string") {
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg?.t === "manifest" && !a.manifest) {
+        const m = msg.m;
+        if (!m || m.v !== 1 || !Array.isArray(m.hashes) || typeof m.size !== "number" || m.piece !== PIECE) {
+          s.failed = true;
+          this.dropSource(a, s);
+          return;
+        }
+        const id = await sha256Hex2(manifestBytes(m));
+        if (id !== a.id) {
+          s.failed = true;
+          this.dropSource(a, s);
+          return;
+        }
+        if (a.manifest) return;
+        a.manifest = m;
+        a.pieces = new Array(m.hashes.length).fill(null);
+        a.info.name = m.name;
+        a.info.size = m.size;
+        this.pump(a);
+      } else if (msg?.t === "none" && Number.isInteger(msg.i)) {
+        s.inFlight.delete(msg.i);
+        a.asked.delete(msg.i);
+        s.failed = true;
+        this.dropSource(a, s);
+      }
+      return;
+    }
+    if (!(data instanceof ArrayBuffer) || data.byteLength < FRAME_HEADER || !a.manifest) return;
+    s.lastByte = now2();
+    const view = new DataView(data);
+    if (view.getUint8(0) !== 80 || view.getUint8(1) !== 70) return;
+    const i = view.getUint32(2);
+    const offset = view.getUint32(6);
+    const length = view.getUint32(10);
+    if (i >= a.pieces.length || a.pieces[i] || length > PIECE || offset + data.byteLength - FRAME_HEADER > length) return;
+    let part = a.partial.get(i);
+    if (!part) {
+      part = { bytes: new Uint8Array(length), got: 0 };
+      a.partial.set(i, part);
+    }
+    part.bytes.set(new Uint8Array(data, FRAME_HEADER), offset);
+    part.got += data.byteLength - FRAME_HEADER;
+    this.counted(a, data.byteLength - FRAME_HEADER);
+    if (part.got < length) return;
+    a.partial.delete(i);
+    s.inFlight.delete(i);
+    a.asked.delete(i);
+    const hash = await sha256Hex2(part.bytes);
+    if (hash !== a.manifest.hashes[i]) {
+      a.info.received -= length;
+      s.failed = true;
+      this.dropSource(a, s);
+      return;
+    }
+    a.pieces[i] = part.bytes;
+    if (a.pieces.every((p) => p)) {
+      const blob = new Blob(a.pieces, { type: a.manifest.type });
+      this.finish(a, null, blob);
+      return;
+    }
+    this.pump(a);
+  }
+  counted(a, bytes) {
+    a.info.received += bytes;
+    a.rateWindow.push({ at: now2(), bytes });
+  }
+  finish(a, error, blob) {
+    if (!this.active.has(a.id)) return;
+    this.active.delete(a.id);
+    if (a.timer) clearInterval(a.timer);
+    for (const s of a.sources.values()) {
+      s.channel.onclose = null;
+      try {
+        s.channel.close();
+      } catch {
+      }
+    }
+    if (blob && a.manifest) {
+      a.info.state = "done";
+      a.info.received = a.manifest.size;
+      a.info.file = blob;
+      this.hold(a.id, a.manifest, blob);
+      this.emit("progress", [...this.downloads(), a.info]);
+      a.done(blob);
+    } else {
+      a.info.state = "failed";
+      a.info.error = error?.message ?? "Failed";
+      this.emit("progress", [...this.downloads(), a.info]);
+      a.fail(error ?? new Error("Failed"));
+    }
+  }
+  // ---------------------------------------------------------------- serving
+  onSideChannel(peerId, name, channel) {
+    if (!name.startsWith("f:")) return;
+    const id = name.slice(2);
+    channel.binaryType = "arraybuffer";
+    const queue = [];
+    let sending = false;
+    const sendNext = async () => {
+      if (sending) return;
+      sending = true;
+      try {
+        while (queue.length && channel.readyState === "open") {
+          const h = this.held.get(id);
+          const i = queue.shift();
+          if (!h || i >= h.manifest.hashes.length) {
+            channel.send(JSON.stringify({ t: "none", i }));
+            continue;
+          }
+          const bytes = new Uint8Array(await h.blob.slice(i * PIECE, Math.min(h.manifest.size, (i + 1) * PIECE)).arrayBuffer());
+          for (let off = 0; off < bytes.length || bytes.length === 0 && off === 0; off += FRAME) {
+            if (channel.bufferedAmount > SEND_HIGH) await drained(channel);
+            if (channel.readyState !== "open") return;
+            const slice = bytes.subarray(off, Math.min(bytes.length, off + FRAME));
+            const frame = new Uint8Array(FRAME_HEADER + slice.length);
+            const v = new DataView(frame.buffer);
+            v.setUint8(0, 80);
+            v.setUint8(1, 70);
+            v.setUint32(2, i);
+            v.setUint32(6, off);
+            v.setUint32(10, bytes.length);
+            frame.set(slice, FRAME_HEADER);
+            channel.send(frame);
+            if (bytes.length === 0) break;
+          }
+        }
+      } catch {
+      } finally {
+        sending = false;
+      }
+    };
+    channel.onmessage = (event) => {
+      if (typeof event.data !== "string") return;
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const h = this.held.get(id);
+      if (msg?.t === "manifest") {
+        if (!h) {
+          try {
+            channel.close();
+          } catch {
+          }
+          return;
+        }
+        try {
+          channel.send(JSON.stringify({ t: "manifest", m: h.manifest }));
+        } catch {
+        }
+      } else if (msg?.t === "piece" && Number.isInteger(msg.i) && msg.i >= 0) {
+        if (queue.length < 64) queue.push(msg.i);
+        void sendNext();
+      }
+    };
+    void peerId;
+  }
+  // ---------------------------------------------------------------- room
+  onControl(from, data) {
+    if (!from || !data || typeof data !== "object" || typeof data.__ppType !== "string" || !data.__ppType.startsWith(FILES_PAYLOAD_PREFIX)) return;
+    if (typeof data.id !== "string" || !/^[0-9a-f]{64}$/.test(data.id)) return;
+    if (data.__ppType === ANNOUNCE2) {
+      let k = this.known.get(data.id);
+      const isNew = !k || !this.liveHolders(data.id, now2()).length;
+      if (!k) {
+        k = { name: String(data.name ?? "file").slice(0, MAX_NAME), size: Math.max(0, Number(data.size) || 0), type: String(data.type ?? "").slice(0, 100), holders: /* @__PURE__ */ new Map() };
+        this.known.set(data.id, k);
+      }
+      const had = k.holders.has(from);
+      k.holders.set(from, now2());
+      if (isNew || !had) this.emit("files", this.list());
+      for (const a of this.active.values()) if (a.id === data.id) this.pump(a);
+    } else if (data.__ppType === GONE) {
+      if (this.known.get(data.id)?.holders.delete(from)) this.emit("files", this.list());
+    }
+  }
+  onPeerGone(peerId) {
+    let changed = false;
+    for (const k of this.known.values()) if (k.holders.delete(peerId)) changed = true;
+    for (const a of this.active.values()) {
+      const s = a.sources.get(peerId);
+      if (s) this.dropSource(a, s);
+    }
+    if (changed) this.emit("files", this.list());
+  }
+  progress() {
+    if (this.active.size) this.emit("progress", this.downloads());
+  }
+  tick() {
+    const t = now2();
+    const me = this.host.mesh.getClientId();
+    for (const a of [...this.active.values()]) {
+      a.rateWindow = a.rateWindow.filter((r) => t - r.at < 3e3);
+      a.info.rate = Math.round(a.rateWindow.reduce((n, r) => n + r.bytes, 0) / 3);
+      const anyone = a.sources.size > 0 || this.liveHolders(a.id, t).some((p) => p !== me);
+      a.idle = anyone ? 0 : a.idle + 1;
+      if (a.idle > 15) this.finish(a, new Error("Nobody who has this file is online"));
+    }
+    let expired = false;
+    for (const [id, k] of this.known) {
+      for (const [p, seen] of k.holders) if (t - seen > HOLDER_STALE_MS) {
+        k.holders.delete(p);
+        expired = true;
+      }
+      if (!k.holders.size && !this.held.has(id) && !this.active.has(id)) this.known.delete(id);
+    }
+    if (expired) this.emit("files", this.list());
+    this.progress();
+  }
+  destroy() {
+    for (const id of [...this.held.keys()]) this.unshare(id);
+    for (const a of [...this.active.values()]) this.finish(a, new Error("Stopped"));
+    clearInterval(this.timer);
+    this.listeners.clear();
+  }
+  emit(event, ...args) {
+    for (const handler of this.listeners.get(event) ?? []) {
+      try {
+        handler(...args);
+      } catch {
+      }
+    }
+  }
+};
+function waitOpen2(channel, ms) {
+  if (channel.readyState === "open") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    channel.addEventListener("open", () => {
+      clearTimeout(timer);
+      resolve(true);
+    }, { once: true });
+    channel.addEventListener("close", () => {
+      clearTimeout(timer);
+      resolve(false);
+    }, { once: true });
+  });
+}
+function drained(channel) {
+  return new Promise((resolve) => {
+    channel.bufferedAmountLowThreshold = SEND_HIGH / 4;
+    const done = () => {
+      channel.removeEventListener("bufferedamountlow", done);
+      channel.removeEventListener("close", done);
+      resolve();
+    };
+    channel.addEventListener("bufferedamountlow", done);
+    channel.addEventListener("close", done);
+  });
+}
+var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // src/index.ts
 var MESH_SIGNAL_PAYLOAD_TYPE = "pp-signal-v1";
@@ -6694,6 +10305,9 @@ async function discoverClosestSignalingServer(options) {
   if (ranked.length === 0) throw new Error("No valid FreeRTC relays are available");
   return ranked[0];
 }
+var memberText = (r) => JSON.stringify(["pp-member", 1, r.peerId, r.incarnation, r.sequence, r.state, r.issuedAt, r.validUntil]);
+var capacityText = (peerId, c) => JSON.stringify(["pp-capacity", 1, peerId, c.maxPeers, c.connectedPeers, c.updatedAt]);
+var topologyText = (peerId, t) => JSON.stringify(["pp-topology", 1, peerId, t.connectedPeerIds, t.updatedAt]);
 var BYTES_MAGIC = [80, 80, 66, 49];
 function encodeBytesFrame(meta, bytes) {
   const m = new TextEncoder().encode(JSON.stringify(meta));
@@ -6722,6 +10336,8 @@ var PartialMesh = class {
     this.signalingClient = null;
     this.discoveredPeers = /* @__PURE__ */ new Set();
     this.clientId = null;
+    /** This peer's identity (freertc): its peer ID is a hash of its key. Set in init(). */
+    this.peerIdentity = null;
     this.selfAliases = /* @__PURE__ */ new Set();
     this.retiredPeerIds = /* @__PURE__ */ new Set();
     // Relay choice (relay-choice.ts): measured joins per relay node ID, and the
@@ -6782,6 +10398,10 @@ var PartialMesh = class {
     this.peerTopologyById = /* @__PURE__ */ new Map();
     this.localCapacityUpdatedAtMs = Date.now();
     this.localTopologyUpdatedAtMs = Date.now();
+    /** The key each peer's verified record named (the one it signs its capacity and links with). */
+    this.memberKeyById = /* @__PURE__ */ new Map();
+    // Membership goes to every neighbour often; the same statement is signed once.
+    this.lastSigned = /* @__PURE__ */ new Map();
     // Membership is re-broadcast whenever a received one changes the view,
     // and every record carries a fresh timestamp, so two peers could answer
     // each other at wire speed: a probe measured eighty membership frames a
@@ -6807,6 +10427,7 @@ var PartialMesh = class {
     const signalingServers = configuredSignalingServers.length > 0 ? configuredSignalingServers : [...DEFAULT_SIGNALING_SERVERS];
     this.role = typeof config.role === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(config.role) ? config.role : null;
     this.dialRoles = Array.isArray(config.dialRoles) ? new Set(config.dialRoles.map(String)) : null;
+    this.identityMode = config.identityMode === "required" ? "required" : "transition";
     this.config = {
       minPeers: config.minPeers ?? 2,
       maxPeers: config.maxPeers ?? 10,
@@ -6859,6 +10480,7 @@ var PartialMesh = class {
       "peer:disconnected",
       "peer:data",
       "peer:bytes",
+      "peer:sidechannel",
       "peer:error",
       "peer:discovered",
       "mesh:ready",
@@ -6867,6 +10489,14 @@ var PartialMesh = class {
       "mesh:graph"
     ];
     events.forEach((event) => this.eventHandlers.set(event, /* @__PURE__ */ new Set()));
+  }
+  /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+  getIdentityMode() {
+    return this.identityMode;
+  }
+  /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
+  getPeerIdentity() {
+    return this.peerIdentity;
   }
   validatePeerLimits(minPeers, maxPeers, tolerantPeers) {
     if (!Number.isSafeInteger(minPeers) || minPeers < 0) {
@@ -6956,12 +10586,11 @@ var PartialMesh = class {
     this.emit("peer:discovered", id);
     this.emit("mesh:graph", this.getGraphSnapshot());
   }
-  loadOrCreateBrowserPeerId(signalingUrls) {
-    let requestedPeerId = Array.from(
-      (globalThis.window?.crypto ?? globalThis.crypto).getRandomValues(new Uint8Array(32)),
-      (value) => value.toString(16).padStart(2, "0")
-    ).join("");
+  async loadOrCreateBrowserPeerId(signalingUrls) {
+    const identity = await createPeerIdentity();
+    const requestedPeerId = identity.peerId;
     let previousPeerId = null;
+    let previousIdentity = null;
     let previousPeerSignalUrls = [];
     let retiredPeerIds = [];
     try {
@@ -6975,6 +10604,12 @@ var PartialMesh = class {
         const isSameTabReturn = navigationType === "reload" || navigationType === "back_forward";
         if (storedPeerId && isSameTabReturn) {
           previousPeerId = storedPeerId;
+          try {
+            const stored = JSON.parse(storage.getItem(`${key}:identity`) || "null");
+            if (stored && stored.peerId === storedPeerId && await isPeerIdentity(stored)) previousIdentity = stored;
+          } catch {
+            previousIdentity = null;
+          }
           try {
             const storedSignalUrls = JSON.parse(storage.getItem(`${key}:relays`) || "[]");
             if (Array.isArray(storedSignalUrls)) {
@@ -7013,11 +10648,12 @@ var PartialMesh = class {
         if (previousPeerId) retiredPeerIds.push(previousPeerId);
         retiredPeerIds = Array.from(new Set(retiredPeerIds)).filter((peerId) => peerId !== requestedPeerId).slice(-64);
         storage.setItem(key, requestedPeerId);
+        storage.setItem(`${key}:identity`, JSON.stringify(identity));
         storage.setItem(retiredKey, JSON.stringify(retiredPeerIds));
       }
     } catch {
     }
-    return { requestedPeerId, previousPeerId, previousPeerSignalUrls, retiredPeerIds };
+    return { identity, requestedPeerId, previousPeerId, previousIdentity, previousPeerSignalUrls, retiredPeerIds };
   }
   rememberBrowserPeerSignalUrls(signalingUrls) {
     try {
@@ -7327,13 +10963,13 @@ var PartialMesh = class {
     const connectedPeers = this.getConnectedPeers();
     const overflow = connectedPeers.length - this.config.maxPeers;
     if (overflow <= 0) return;
-    const now = Date.now();
+    const now3 = Date.now();
     for (const [peerId, until] of this.bridgeGraceUntilMs) {
-      if (until <= now || !connectedPeers.includes(peerId)) this.bridgeGraceUntilMs.delete(peerId);
+      if (until <= now3 || !connectedPeers.includes(peerId)) this.bridgeGraceUntilMs.delete(peerId);
     }
     if (this.bridgeGraceUntilMs.size > 0 && overflow <= this.config.tolerantPeers) {
       if (!this.bridgeTrimTimer) {
-        const wait = Math.max(...this.bridgeGraceUntilMs.values()) - now + 50;
+        const wait = Math.max(...this.bridgeGraceUntilMs.values()) - now3 + 50;
         this.bridgeTrimTimer = setTimeout(() => {
           this.bridgeTrimTimer = null;
           this.trimExcessPeers();
@@ -7364,7 +11000,7 @@ var PartialMesh = class {
       needy: (() => {
         const capacity = this.freshPeerCapacity(peerId);
         if (capacity) return capacity.connectedPeers <= this.config.minPeers;
-        return now - (this.peerConnectedAtMs.get(peerId) ?? 0) < NEEDY_UNREPORTED_MS;
+        return now3 - (this.peerConnectedAtMs.get(peerId) ?? 0) < NEEDY_UNREPORTED_MS;
       })()
     })).sort((a, b) => {
       if (a.needy !== b.needy) return a.needy ? 1 : -1;
@@ -7383,17 +11019,17 @@ var PartialMesh = class {
     }
   }
   getOldestPendingAgeMs() {
-    const now = Date.now();
+    const now3 = Date.now();
     let oldest = 0;
     for (const peerId of this.connecting) {
-      const startedAt = this.connectionStartedAtMs.get(peerId) ?? now;
-      const age = Math.max(0, now - startedAt);
+      const startedAt = this.connectionStartedAtMs.get(peerId) ?? now3;
+      const age = Math.max(0, now3 - startedAt);
       if (age > oldest) oldest = age;
     }
     for (const peer of this.peers.values()) {
       if (peer.connected) continue;
-      const startedAt = this.connectionStartedAtMs.get(peer.id) ?? now;
-      const age = Math.max(0, now - startedAt);
+      const startedAt = this.connectionStartedAtMs.get(peer.id) ?? now3;
+      const age = Math.max(0, now3 - startedAt);
       if (age > oldest) oldest = age;
     }
     return oldest;
@@ -7423,10 +11059,10 @@ var PartialMesh = class {
     return BigInt((leftHash ^ rightHash) >>> 0);
   }
   cecrNumericPeerId(peerId) {
-    const hex = this.normalizePeerId(peerId).replace(/-/g, "").toLowerCase();
-    if (hex.length !== 64 || !this.isHexId(hex)) return null;
+    const hex2 = this.normalizePeerId(peerId).replace(/-/g, "").toLowerCase();
+    if (hex2.length !== 64 || !this.isHexId(hex2)) return null;
     try {
-      return BigInt(`0x${hex}`);
+      return BigInt(`0x${hex2}`);
     } catch {
       return null;
     }
@@ -7494,8 +11130,8 @@ var PartialMesh = class {
   maybeRebalanceForCloserPeer(candidates) {
     const selfId = this.normalizePeerId(this.clientId);
     if (!selfId || this.config.tolerantPeers <= 0) return false;
-    const now = Date.now();
-    if (now < this.rebalanceCooldownUntilMs) {
+    const now3 = Date.now();
+    if (now3 < this.rebalanceCooldownUntilMs) {
       return false;
     }
     const connectedPeers = this.getConnectedPeers();
@@ -7530,8 +11166,8 @@ var PartialMesh = class {
     });
     const farthestConnected = connectedByDistance[connectedByDistance.length - 1];
     const closestCandidate = candidateByDistance.find((candidate) => {
-      const discoveredAgeMs = now - candidate.discoveredAt;
-      const sinceAttemptMs = now - candidate.lastAttemptAt;
+      const discoveredAgeMs = now3 - candidate.discoveredAt;
+      const sinceAttemptMs = now3 - candidate.lastAttemptAt;
       return discoveredAgeMs >= 1e3 && sinceAttemptMs >= 5e3;
     });
     if (!closestCandidate || !farthestConnected) {
@@ -7540,7 +11176,7 @@ var PartialMesh = class {
     if (farthestConnected.cecrProtected) {
       return false;
     }
-    const connectedAgeMs = now - (farthestConnected.connectedAt || 0);
+    const connectedAgeMs = now3 - (farthestConnected.connectedAt || 0);
     if (connectedAgeMs < REBALANCE_EDGE_MIN_AGE_MS) {
       return false;
     }
@@ -7557,10 +11193,10 @@ var PartialMesh = class {
     if (otherDiscoveredPeers < 1) {
       return false;
     }
-    this.rebalanceCooldownUntilMs = now + this.rebalanceCooldownMs;
+    this.rebalanceCooldownUntilMs = now3 + this.rebalanceCooldownMs;
     this.rebalanceCooldownMs = Math.min(REBALANCE_COOLDOWN_MAX_MS, this.rebalanceCooldownMs * 2);
-    this.rebalanceAttemptAtMs.set(closestCandidate.peerId, now);
-    this.rebalanceAttemptAtMs.set(farthestConnected.peerId, now);
+    this.rebalanceAttemptAtMs.set(closestCandidate.peerId, now3);
+    this.rebalanceAttemptAtMs.set(farthestConnected.peerId, now3);
     this.pendingRebalanceDropByTarget.set(closestCandidate.peerId, farthestConnected.peerId);
     this.emit("signaling:log", {
       message: `[rebalance] dial priority ${closestCandidate.peerId.slice(0, 8)} then drop ${farthestConnected.peerId.slice(0, 8)}`
@@ -7580,11 +11216,14 @@ var PartialMesh = class {
       this.config.signalingServers.map((url) => this.normalizeSignalingUrl(url))
     ));
     const {
+      identity,
       requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds
-    } = this.loadOrCreateBrowserPeerId(signalingCandidates);
+    } = await this.loadOrCreateBrowserPeerId(signalingCandidates);
+    this.peerIdentity = identity;
     this.clientId = requestedPeerId;
     this.addSelfAlias(requestedPeerId);
     this.emit("identity:ready", { clientId: requestedPeerId });
@@ -7615,8 +11254,11 @@ var PartialMesh = class {
     this.signalingClient = new freertc_client_adapter_default(signalingUrls, {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
+      identity,
+      identityMode: this.identityMode,
       peerId: requestedPeerId,
       previousPeerId,
+      previousIdentity,
       previousPeerSignalUrls,
       retiredPeerIds,
       iceServers: this.config.iceServers,
@@ -7673,6 +11315,9 @@ var PartialMesh = class {
     });
     this.signalingClient.on("disconnected", () => {
       this.emit("signaling:disconnected");
+    });
+    this.signalingClient.on("sidechannel", (data) => {
+      this.emit("peer:sidechannel", data);
     });
     this.signalingClient.on("lifecycle:resume", (data) => {
       this.recoverMeshAfterInactivity(String(data?.reason || "resume"));
@@ -7857,14 +11502,14 @@ var PartialMesh = class {
     if (!this.config.autoDiscover) return;
     const connected = this.getConnectedPeers().length;
     const pending = this.getPendingPeerCount();
-    const now = Date.now();
+    const now3 = Date.now();
     const underConnected = connected < this.config.minPeers;
     const hasFewCandidates = this.discoveredPeers.size < this.config.minPeers;
     const saturatedWithoutSpareCandidates = connected >= this.config.maxPeers && this.discoveredPeers.size <= connected;
     const negotiationNeedsFreshSnapshot = pending > 0;
     if (!underConnected && !hasFewCandidates && !saturatedWithoutSpareCandidates && !negotiationNeedsFreshSnapshot) return;
-    if (now - this.lastDiscoveryRefreshAtMs < this.discoveryRefreshWaitMs) return;
-    this.lastDiscoveryRefreshAtMs = now;
+    if (now3 - this.lastDiscoveryRefreshAtMs < this.discoveryRefreshWaitMs) return;
+    this.lastDiscoveryRefreshAtMs = now3;
     this.discoveryRefreshWaitMs = Math.min(this.discoveryRefreshWaitMs * 2, DISCOVERY_REFRESH_MAX_MS);
     try {
       this.signalingClient?.joinSession(this.config.sessionId);
@@ -7887,7 +11532,7 @@ var PartialMesh = class {
     }
   }
   recoverMeshAfterInactivity(reason) {
-    const now = Date.now();
+    const now3 = Date.now();
     if (!isAttentionChangeOnly(reason)) {
       this.dialFailureCount.clear();
       this.dialBackoffUntilMs.clear();
@@ -7904,7 +11549,7 @@ var PartialMesh = class {
       this.emit("signaling:log", {
         message: `[webrtc] ${reason} recovery: revalidating transports immediately`
       });
-      this.recoverOrphanedRtcNegotiations(now);
+      this.recoverOrphanedRtcNegotiations(now3);
       this.maybeRecoverStalledNegotiations();
       this.maintainPeerConnections();
     } catch {
@@ -7917,7 +11562,7 @@ var PartialMesh = class {
    * peer. Without local peer/pending state, the normal negotiation watchdog
    * cannot see it, while connectToPeerInternal treats it as active forever.
    */
-  recoverOrphanedRtcNegotiations(now = Date.now()) {
+  recoverOrphanedRtcNegotiations(now3 = Date.now()) {
     const connections = this.signalingClient?.client?.mesh?.connections;
     if (!connections || typeof connections.entries !== "function") return;
     for (const [rawPeerId, entry] of Array.from(connections.entries())) {
@@ -7934,10 +11579,10 @@ var PartialMesh = class {
         continue;
       }
       const lastSeen = Number(entry?.lastSeen);
-      const initialObservation = Number.isFinite(lastSeen) && lastSeen > 0 ? Math.min(now, lastSeen) : now;
+      const initialObservation = Number.isFinite(lastSeen) && lastSeen > 0 ? Math.min(now3, lastSeen) : now3;
       const firstSeenAt = this.orphanRtcFirstSeenAtMs.get(peerId) ?? initialObservation;
       this.orphanRtcFirstSeenAtMs.set(peerId, firstSeenAt);
-      const orphanAgeMs = Math.max(0, now - firstSeenAt);
+      const orphanAgeMs = Math.max(0, now3 - firstSeenAt);
       const terminalTransport = connectionState === "failed" || connectionState === "closed" || String(entry?.state ?? "").toLowerCase() === "dead";
       const staleAfterMs = terminalTransport ? 0 : Math.max(6e3, this.config.connectionTimeoutMs);
       if (orphanAgeMs < staleAfterMs) continue;
@@ -7964,7 +11609,7 @@ var PartialMesh = class {
     }
   }
   maybeRecoverStalledNegotiations() {
-    const now = Date.now();
+    const now3 = Date.now();
     const connectedCount = this.getConnectedPeerCount();
     const isolated = connectedCount === 0 && this.dialCandidatePeerIds(true).length > 0;
     const ownerTimeoutMs = Math.max(NEGOTIATION_DEAD_TRANSPORT_DEADLINE_MS, this.config.connectionTimeoutMs);
@@ -7992,15 +11637,15 @@ var PartialMesh = class {
       const repeatedlyFailing = (this.dialFailureCount.get(peer.id) ?? 0) >= 2;
       const timeoutMs = activeIce || connectedWithoutChannel ? activeIceTimeoutMs : deadTransport ? ownerTimeoutMs : offerTimeoutMs;
       const phase = deadTransport ? "dead" : connectedWithoutChannel ? "sctp" : activeIce ? "ice" : stalledOffer ? "offer" : noRtcProgress ? "pending" : "idle";
-      const startedAt = this.connectionStartedAtMs.get(peer.id) ?? now;
+      const startedAt = this.connectionStartedAtMs.get(peer.id) ?? now3;
       const tracked = this.negotiationPhaseByPeerId.get(peer.id);
       const firstSeenAt = tracked?.firstSeenAt ?? startedAt;
       if (!tracked || tracked.phase !== phase) {
         this.negotiationPhaseByPeerId.set(peer.id, { phase, firstSeenAt });
-        if (tracked) this.connectionStartedAtMs.set(peer.id, now);
+        if (tracked) this.connectionStartedAtMs.set(peer.id, now3);
       }
-      const ageMs = Math.max(0, now - (this.connectionStartedAtMs.get(peer.id) ?? now));
-      const totalAgeMs = Math.max(0, now - firstSeenAt);
+      const ageMs = Math.max(0, now3 - (this.connectionStartedAtMs.get(peer.id) ?? now3));
+      const totalAgeMs = Math.max(0, now3 - firstSeenAt);
       if (ageMs < timeoutMs && totalAgeMs < NEGOTIATION_TOTAL_BUDGET_MS) continue;
       if (!stalledOffer && !deadTransport && !noRtcProgress && !connectedWithoutChannel && !activeIce) {
         continue;
@@ -8037,16 +11682,16 @@ var PartialMesh = class {
     const isolatedThresholdMs = Math.max(3500, Math.min(thresholdMs, 8e3));
     const hasStalePending = pending > 0 && oldestPendingAge >= isolatedThresholdMs;
     const hasRepeatedFailures = candidatePeerIds.some((peerId) => (this.dialFailureCount.get(peerId) ?? 0) >= 3);
-    const now = Date.now();
+    const now3 = Date.now();
     if (!underConnected && !isolated) {
       this.underConnectedSinceMs = null;
       return;
     }
     if (isolated && (hasStalePending || hasRepeatedFailures)) {
-      if (now - this.lastUnderConnectedRecoveryAtMs < isolatedThresholdMs) {
+      if (now3 - this.lastUnderConnectedRecoveryAtMs < isolatedThresholdMs) {
         return;
       }
-      this.lastUnderConnectedRecoveryAtMs = now;
+      this.lastUnderConnectedRecoveryAtMs = now3;
       this.emit("signaling:log", {
         message: "[webrtc] isolated recovery: preserving FreeRTC negotiation and refreshing discovery"
       });
@@ -8065,13 +11710,13 @@ var PartialMesh = class {
       }
     }
     if (this.underConnectedSinceMs == null) {
-      this.underConnectedSinceMs = now;
+      this.underConnectedSinceMs = now3;
       return;
     }
-    if (now - this.underConnectedSinceMs < thresholdMs) return;
-    if (now - this.lastUnderConnectedRecoveryAtMs < thresholdMs) return;
-    this.lastUnderConnectedRecoveryAtMs = now;
-    this.underConnectedSinceMs = now;
+    if (now3 - this.underConnectedSinceMs < thresholdMs) return;
+    if (now3 - this.lastUnderConnectedRecoveryAtMs < thresholdMs) return;
+    this.lastUnderConnectedRecoveryAtMs = now3;
+    this.underConnectedSinceMs = now3;
     this.emit("signaling:log", {
       message: "[webrtc] under-connected recovery: refreshing discovery without resetting FreeRTC"
     });
@@ -8098,9 +11743,9 @@ var PartialMesh = class {
     this.lastDialFailureAtMs.delete(peerId);
     this.dialBackoffUntilMs.delete(peerId);
   }
-  forgetStaleDialFailures(now) {
+  forgetStaleDialFailures(now3) {
     for (const [peerId, failedAt] of this.lastDialFailureAtMs) {
-      if (now - failedAt < DIAL_FAILURE_MEMORY_MS) continue;
+      if (now3 - failedAt < DIAL_FAILURE_MEMORY_MS) continue;
       this.lastDialFailureAtMs.delete(peerId);
       this.dialFailureCount.delete(peerId);
     }
@@ -8123,10 +11768,10 @@ var PartialMesh = class {
     }
     this.noteDialSuccess(peerId);
   }
-  noteStablePeerConnections(now) {
+  noteStablePeerConnections(now3) {
     for (const [peerId, connectedAt] of this.peerConnectedAtMs) {
       if (!this.peers.get(peerId)?.connected) continue;
-      if (now - connectedAt >= STABLE_PEER_CONNECTION_MS) {
+      if (now3 - connectedAt >= STABLE_PEER_CONNECTION_MS) {
         this.noteDialSuccess(peerId);
       }
     }
@@ -8237,10 +11882,10 @@ var PartialMesh = class {
     return role !== null && this.dialRoles.has(role);
   }
   maintainPeerConnections() {
-    const now = Date.now();
-    this.noteStablePeerConnections(now);
-    this.forgetStaleDialFailures(now);
-    this.recoverOrphanedRtcNegotiations(now);
+    const now3 = Date.now();
+    this.noteStablePeerConnections(now3);
+    this.forgetStaleDialFailures(now3);
+    this.recoverOrphanedRtcNegotiations(now3);
     const connectedCount = this.getConnectedPeerCount();
     const pendingCount = this.getPendingPeerCount();
     const candidatePeerIds = this.dialCandidatePeerIds(connectedCount === 0);
@@ -8272,10 +11917,10 @@ var PartialMesh = class {
         this.connectToPeer(peerId);
       }
     } else if (totalInProgress < fillCeiling && available.length > 0) {
-      if (now < this.rebalanceCooldownUntilMs || now < this.fillBackoffUntilMs) {
+      if (now3 < this.rebalanceCooldownUntilMs || now3 < this.fillBackoffUntilMs) {
         return;
       }
-      if (this.fillBackoffMs > 0 && now - this.fillBackoffUntilMs > FILL_BACKOFF_MAX_MS) this.fillBackoffMs = 0;
+      if (this.fillBackoffMs > 0 && now3 - this.fillBackoffUntilMs > FILL_BACKOFF_MAX_MS) this.fillBackoffMs = 0;
       const healthy = connectedCount > this.config.minPeers;
       const withRoom = (peerId) => {
         const capacity = this.freshPeerCapacity(peerId);
@@ -8298,8 +11943,8 @@ var PartialMesh = class {
         return ourListed.every((member) => member === selfId || this.peerDistance(member, peerId) > mine);
       };
       const foreign = available.filter((peerId) => !this.globalPeers.has(peerId) && this.activeSignalingPeers.has(peerId) && weAreNearest(peerId));
-      if (foreign.length > 0 && now - this.lastBridgeDialAtMs >= BRIDGE_DIAL_INTERVAL_MS) {
-        this.lastBridgeDialAtMs = now;
+      if (foreign.length > 0 && now3 - this.lastBridgeDialAtMs >= BRIDGE_DIAL_INTERVAL_MS) {
+        this.lastBridgeDialAtMs = now3;
         const target = foreign.slice().sort((a, b) => this.compareDialCandidates(a, b))[0];
         this.emit("signaling:log", { message: `[bridge] dial ${target.slice(0, 8)}: listed by the relay, not in our membership` });
         this.connectToPeerInternal(target, true);
@@ -8437,6 +12082,16 @@ var PartialMesh = class {
     }
   }
   /**
+   * Another data channel on the WebRTC link to a linked neighbour, for traffic with its own delivery
+   * rules (media: unordered, no retransmits, the default). Null when the peer is not linked over WebRTC.
+   * The neighbour receives it as 'peer:sidechannel'. Relays never carry these.
+   */
+  openSideChannel(peerId, name, init) {
+    const peerConnection = this.peers.get(peerId);
+    if (!peerConnection?.connected) return null;
+    return this.signalingClient?.openSideChannel(peerId, name, init) ?? null;
+  }
+  /**
    * Broadcast data to all connected peers
    */
   broadcast(data) {
@@ -8509,7 +12164,8 @@ var PartialMesh = class {
       signalingServers: [...this.config.signalingServers],
       iceServers: this.config.iceServers ? this.config.iceServers.map((server) => ({ ...server })) : null,
       role: this.role,
-      dialRoles: this.dialRoles ? [...this.dialRoles] : null
+      dialRoles: this.dialRoles ? [...this.dialRoles] : null,
+      identityMode: this.identityMode
     };
   }
   /**
@@ -8589,8 +12245,8 @@ var PartialMesh = class {
   }
   /** Reconstruct the complete currently-known node and undirected edge snapshot. */
   getGraphSnapshot() {
-    const now = Date.now();
-    this.pruneMembershipRecords(now, false);
+    const now3 = Date.now();
+    this.pruneMembershipRecords(now3, false);
     const self = this.normalizePeerId(this.clientId) || null;
     const connected = new Set(this.getConnectedPeers());
     const knownIds = /* @__PURE__ */ new Set();
@@ -8684,7 +12340,7 @@ var PartialMesh = class {
       edges,
       complete: missingTopologyPeerIds.length === 0,
       missingTopologyPeerIds,
-      generatedAt: now
+      generatedAt: now3
     };
   }
   /**
@@ -8736,26 +12392,41 @@ var PartialMesh = class {
   renewLocalMembership(force = false) {
     const self = this.normalizePeerId(this.clientId);
     if (!self) return false;
-    const now = Date.now();
+    const now3 = Date.now();
     const existing = this.membershipRecordsById.get(self);
-    if (!force && existing?.state === "alive" && existing.validUntil != null && existing.validUntil - now > this.config.membershipGossipIntervalMs * 2) return false;
+    if (!force && existing?.state === "alive" && existing.validUntil != null && existing.validUntil - now3 > this.config.membershipGossipIntervalMs * 2) return false;
     this.membershipSequence += 1;
-    this.membershipRecordsById.set(self, {
+    this.membershipRecordsById.set(self, this.signedOwnRecord({
       peerId: self,
       incarnation: this.membershipIncarnation,
       sequence: this.membershipSequence,
       state: "alive",
-      issuedAt: now,
-      validUntil: now + this.config.membershipLeaseMs
-    });
+      issuedAt: now3,
+      validUntil: now3 + this.config.membershipLeaseMs
+    }));
     return true;
+  }
+  /** This peer's own record, signed by its identity (when it has one). */
+  signedOwnRecord(record) {
+    const identity = this.peerIdentity;
+    if (!identity || identity.peerId !== record.peerId) return record;
+    return { ...record, key: identity.publicKey, sig: signAsPeer(memberText(record), identity.privateKey) };
+  }
+  /**
+   * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+   * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+   */
+  signedBy(peerId, text, sig, key) {
+    if (!this.peerIdentity) return true;
+    if (sig === void 0 && key == null && this.identityMode !== "required") return !this.memberKeyById.has(peerId);
+    return signedByPeer(peerId, text, sig, key ?? this.memberKeyById.get(peerId));
   }
   isMembershipRecordNewer(incoming, existing) {
     if (!existing) return true;
     if (incoming.incarnation !== existing.incarnation) return incoming.incarnation > existing.incarnation;
     return incoming.sequence > existing.sequence;
   }
-  mergeMembershipRecord(record, now = Date.now()) {
+  mergeMembershipRecord(record, now3 = Date.now()) {
     const peerId = this.normalizePeerId(record.peerId);
     if (!peerId || this.isSelfAlias(peerId) || this.retiredPeerIds.has(peerId)) return false;
     const canonicalId = peerId.replace(/-/g, "").toLowerCase();
@@ -8763,13 +12434,13 @@ var PartialMesh = class {
     if (!Number.isSafeInteger(record.incarnation) || record.incarnation < 0) return false;
     if (!Number.isSafeInteger(record.sequence) || record.sequence < 0) return false;
     if (!Number.isSafeInteger(record.issuedAt) || record.issuedAt <= 0) return false;
-    if (record.issuedAt > now + this.config.membershipClockSkewMs) return false;
+    if (record.issuedAt > now3 + this.config.membershipClockSkewMs) return false;
     if (record.state !== "alive" && record.state !== "left") return false;
     if (record.state === "alive") {
       if (!Number.isSafeInteger(record.validUntil)) return false;
       if ((record.validUntil ?? 0) <= record.issuedAt) return false;
       if ((record.validUntil ?? 0) - record.issuedAt > this.config.membershipLeaseMs) return false;
-      if ((record.validUntil ?? 0) + this.config.membershipTombstoneRetentionMs <= now) return false;
+      if ((record.validUntil ?? 0) + this.config.membershipTombstoneRetentionMs <= now3) return false;
     } else if (record.validUntil !== null) {
       return false;
     }
@@ -8778,7 +12449,7 @@ var PartialMesh = class {
     if (existing && existing.incarnation === normalized.incarnation && existing.sequence === normalized.sequence) {
       const identical = existing.state === normalized.state && existing.issuedAt === normalized.issuedAt && existing.validUntil === normalized.validUntil;
       if (!identical) {
-        this.membershipEquivocationAtById.set(peerId, now);
+        this.membershipEquivocationAtById.set(peerId, now3);
         return true;
       }
       return false;
@@ -8788,10 +12459,10 @@ var PartialMesh = class {
     return true;
   }
   rebuildGlobalMembership(emitChanges = true) {
-    const now = Date.now();
+    const now3 = Date.now();
     const next = /* @__PURE__ */ new Set();
     for (const record of this.membershipRecordsById.values()) {
-      if (record.state === "alive" && record.validUntil != null && record.validUntil > now && !this.isSelfAlias(record.peerId) && !this.retiredPeerIds.has(record.peerId) && !this.membershipEquivocationAtById.has(record.peerId)) next.add(record.peerId);
+      if (record.state === "alive" && record.validUntil != null && record.validUntil > now3 && !this.isSelfAlias(record.peerId) && !this.retiredPeerIds.has(record.peerId) && !this.membershipEquivocationAtById.has(record.peerId)) next.add(record.peerId);
     }
     const changed = next.size !== this.globalPeers.size || Array.from(next).some((peerId) => !this.globalPeers.has(peerId));
     if (!changed) return false;
@@ -8808,17 +12479,17 @@ var PartialMesh = class {
     }
     return true;
   }
-  pruneMembershipRecords(now = Date.now(), emitChanges = true) {
+  pruneMembershipRecords(now3 = Date.now(), emitChanges = true) {
     let pruned = false;
     for (const [peerId, record] of this.membershipRecordsById.entries()) {
-      const expiredAlive = record.state === "alive" && (record.validUntil == null || record.validUntil + this.config.membershipTombstoneRetentionMs <= now);
-      const expiredTombstone = record.state === "left" && now - record.issuedAt > this.config.membershipTombstoneRetentionMs;
+      const expiredAlive = record.state === "alive" && (record.validUntil == null || record.validUntil + this.config.membershipTombstoneRetentionMs <= now3);
+      const expiredTombstone = record.state === "left" && now3 - record.issuedAt > this.config.membershipTombstoneRetentionMs;
       if (!expiredAlive && !expiredTombstone) continue;
       this.membershipRecordsById.delete(peerId);
       pruned = true;
     }
     for (const [peerId, quarantinedAt] of this.membershipEquivocationAtById.entries()) {
-      if (now - quarantinedAt <= this.config.membershipTombstoneRetentionMs) continue;
+      if (now3 - quarantinedAt <= this.config.membershipTombstoneRetentionMs) continue;
       this.membershipEquivocationAtById.delete(peerId);
       pruned = true;
     }
@@ -8826,19 +12497,29 @@ var PartialMesh = class {
   }
   membershipRecordsForWire() {
     const records = {};
-    const now = Date.now();
+    const now3 = Date.now();
     for (const record of this.membershipRecordsById.values()) {
-      if (record.state === "alive" && (record.validUntil == null || record.validUntil <= now)) continue;
-      if (record.state === "left" && now - record.issuedAt > this.config.membershipTombstoneRetentionMs) continue;
+      if (record.state === "alive" && (record.validUntil == null || record.validUntil <= now3)) continue;
+      if (record.state === "left" && now3 - record.issuedAt > this.config.membershipTombstoneRetentionMs) continue;
       records[record.peerId] = [
         record.incarnation,
         record.sequence,
         record.state,
         record.issuedAt,
-        record.validUntil
+        record.validUntil,
+        ...record.key && record.sig ? [record.key, record.sig] : []
       ];
     }
     return records;
+  }
+  signedOnce(text, privateKey) {
+    let sig = this.lastSigned.get(text);
+    if (!sig) {
+      sig = signAsPeer(text, privateKey);
+      if (this.lastSigned.size > 8) this.lastSigned.clear();
+      this.lastSigned.set(text, sig);
+    }
+    return sig;
   }
   sendMembership(toPeerId) {
     const self = this.normalizePeerId(this.clientId);
@@ -8851,15 +12532,29 @@ var PartialMesh = class {
     const topology = {};
     for (const [peerId, state] of this.peerCapacityById.entries()) {
       if (!all.has(peerId)) continue;
-      capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt];
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
+      capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     for (const [peerId, state] of this.peerTopologyById.entries()) {
       if (!all.has(peerId)) continue;
-      topology[peerId] = [state.connectedPeerIds, state.updatedAt];
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
+      topology[peerId] = [state.signedIds ?? state.connectedPeerIds, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     if (self) {
-      capacities[self] = [this.config.maxPeers, this.getConnectedPeerCount(), this.localCapacityUpdatedAtMs];
-      topology[self] = [this.getConnectedPeers().slice().sort(), this.localTopologyUpdatedAtMs];
+      const capacity = { maxPeers: this.config.maxPeers, connectedPeers: this.getConnectedPeerCount(), updatedAt: this.localCapacityUpdatedAtMs };
+      const links = { connectedPeerIds: this.getConnectedPeers().slice().sort(), updatedAt: this.localTopologyUpdatedAtMs };
+      const identity = this.peerIdentity?.peerId === self ? this.peerIdentity : null;
+      capacities[self] = [
+        capacity.maxPeers,
+        capacity.connectedPeers,
+        capacity.updatedAt,
+        ...identity ? [this.signedOnce(capacityText(self, capacity), identity.privateKey)] : []
+      ];
+      topology[self] = [
+        links.connectedPeerIds,
+        links.updatedAt,
+        ...identity ? [this.signedOnce(topologyText(self, links), identity.privateKey)] : []
+      ];
     }
     const payload = JSON.stringify({
       __membership: true,
@@ -8903,8 +12598,8 @@ var PartialMesh = class {
     this.renewalForwardTimer.unref?.();
   }
   broadcastMembership(exceptPeerId) {
-    const now = Date.now();
-    const elapsed = now - this.membershipBroadcastAtMs;
+    const now3 = Date.now();
+    const elapsed = now3 - this.membershipBroadcastAtMs;
     if (elapsed < MEMBERSHIP_BROADCAST_MIN_INTERVAL_MS) {
       if (!this.membershipBroadcastTimer) {
         this.membershipBroadcastTimer = setTimeout(() => {
@@ -8915,7 +12610,7 @@ var PartialMesh = class {
       }
       return;
     }
-    this.membershipBroadcastAtMs = now;
+    this.membershipBroadcastAtMs = now3;
     for (const peerId of this.getConnectedPeers()) {
       if (peerId !== exceptPeerId) this.sendMembership(peerId);
     }
@@ -8943,7 +12638,7 @@ var PartialMesh = class {
     let capacityChanged = false;
     let topologyChanged = false;
     let departureMerged = false;
-    const now = Date.now();
+    const now3 = Date.now();
     const renewed = [];
     const returning = [];
     for (const [rawPeerId, rawRecord] of Object.entries(records || {})) {
@@ -8956,9 +12651,12 @@ var PartialMesh = class {
         sequence: Math.floor(Number(rawRecord[1])),
         state: rawRecord[2] === "left" ? "left" : "alive",
         issuedAt: Math.floor(Number(rawRecord[3])),
-        validUntil: rawRecord[4] === null ? null : Math.floor(Number(rawRecord[4]))
+        validUntil: rawRecord[4] === null ? null : Math.floor(Number(rawRecord[4])),
+        ...typeof rawRecord[5] === "string" && typeof rawRecord[6] === "string" ? { key: rawRecord[5], sig: rawRecord[6] } : {}
       };
-      if (this.mergeMembershipRecord(record, now)) {
+      if (!this.signedBy(peerId, memberText(record), record.sig, record.key ?? null)) continue;
+      if (record.key) this.memberKeyById.set(peerId, record.key);
+      if (this.mergeMembershipRecord(record, now3)) {
         membershipChanged = true;
         if (record.state === "left") {
           departureMerged = true;
@@ -8978,16 +12676,16 @@ var PartialMesh = class {
         incarnation: existing?.incarnation ?? 0,
         sequence: (existing?.sequence ?? 0) + 1,
         state: "left",
-        issuedAt: now,
+        issuedAt: now3,
         validUntil: null
       };
-      if (this.mergeMembershipRecord(left, now)) {
+      if (this.mergeMembershipRecord(left, now3)) {
         membershipChanged = true;
         this.forgetDepartedPeer(normalizedFromPeerId);
         departureMerged = true;
       }
     }
-    for (const raw of incoming) {
+    for (const raw of this.peerIdentity && this.identityMode === "required" ? [] : incoming) {
       const id = this.normalizePeerId(raw);
       if (!id || this.isSelfAlias(id) || this.retiredPeerIds.has(id)) continue;
       const existing = this.membershipRecordsById.get(id);
@@ -8995,11 +12693,11 @@ var PartialMesh = class {
       if (this.mergeMembershipRecord({
         peerId: id,
         incarnation: 0,
-        sequence: now,
+        sequence: now3,
         state: "alive",
-        issuedAt: now,
-        validUntil: now + this.config.membershipLeaseMs
-      }, now)) membershipChanged = true;
+        issuedAt: now3,
+        validUntil: now3 + this.config.membershipLeaseMs
+      }, now3)) membershipChanged = true;
     }
     const viewChanged = this.rebuildGlobalMembership(false);
     if (viewChanged) membershipChanged = true;
@@ -9020,7 +12718,9 @@ var PartialMesh = class {
       if (!Number.isSafeInteger(maxPeers) || maxPeers < 1 || !Number.isSafeInteger(connectedPeers) || connectedPeers < 0 || !Number.isSafeInteger(updatedAt) || updatedAt <= 0) continue;
       const existing = this.peerCapacityById.get(peerId);
       if (existing && existing.updatedAt >= updatedAt) continue;
-      this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt });
+      const sig = typeof rawState[3] === "string" ? rawState[3] : void 0;
+      if (!this.signedBy(peerId, capacityText(peerId, { maxPeers, connectedPeers, updatedAt }), sig)) continue;
+      this.peerCapacityById.set(peerId, { maxPeers, connectedPeers, updatedAt, ...sig ? { sig } : {} });
       capacityChanged = true;
     }
     for (const [rawPeerId, rawState] of Object.entries(topology || {})) {
@@ -9028,13 +12728,16 @@ var PartialMesh = class {
       if (!peerId || this.isSelfAlias(peerId) || this.retiredPeerIds.has(peerId)) continue;
       if (!Array.isArray(rawState) || rawState.length < 2 || !Array.isArray(rawState[0])) continue;
       const updatedAt = Math.floor(Number(rawState[1]));
-      if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0 || updatedAt > now + this.config.membershipClockSkewMs) continue;
+      if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0 || updatedAt > now3 + this.config.membershipClockSkewMs) continue;
       const connectedPeerIds = Array.from(new Set(
         rawState[0].map((value) => this.normalizePeerId(typeof value === "string" ? value : "")).filter((id) => id && id !== peerId && !this.retiredPeerIds.has(id))
       )).sort();
       const existing = this.peerTopologyById.get(peerId);
       if (existing && existing.updatedAt >= updatedAt) continue;
-      this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt });
+      const sig = typeof rawState[2] === "string" ? rawState[2] : void 0;
+      const signedIds = rawState[0].filter((value) => typeof value === "string");
+      if (!this.signedBy(peerId, topologyText(peerId, { connectedPeerIds: signedIds, updatedAt }), sig)) continue;
+      this.peerTopologyById.set(peerId, { connectedPeerIds, updatedAt, ...sig ? { sig, signedIds } : {} });
       topologyChanged = true;
     }
     if (membershipChanged || capacityChanged || topologyChanged) {
@@ -9060,16 +12763,24 @@ var PartialMesh = class {
     const neighbours = this.getConnectedPeers();
     if (!self || neighbours.length === 0 || !this.signalingClient) return false;
     this.membershipSequence += 1;
-    const now = Date.now();
-    const left = [this.membershipIncarnation, this.membershipSequence, "left", now, null];
-    this.membershipRecordsById.set(self, {
+    const now3 = Date.now();
+    const record = this.signedOwnRecord({
       peerId: self,
       incarnation: this.membershipIncarnation,
       sequence: this.membershipSequence,
       state: "left",
-      issuedAt: now,
+      issuedAt: now3,
       validUntil: null
     });
+    this.membershipRecordsById.set(self, record);
+    const left = [
+      record.incarnation,
+      record.sequence,
+      "left",
+      now3,
+      null,
+      ...record.key && record.sig ? [record.key, record.sig] : []
+    ];
     const payload = JSON.stringify({
       __membership: true,
       peers: [],
@@ -9113,7 +12824,7 @@ var PartialMesh = class {
       this.renewalForwardTimer = null;
     }
     this.renewalForwardIds.clear();
-    const announced = this.announceLeave();
+    const announced2 = this.announceLeave();
     const closingClient = this.signalingClient;
     const closingPeerIds = Array.from(this.peers.keys());
     const closeLinks = () => {
@@ -9153,7 +12864,7 @@ var PartialMesh = class {
     this.dialFailureCount.clear();
     this.dialBackoffUntilMs.clear();
     this.signalingClient = null;
-    if (announced) {
+    if (announced2) {
       const timer = setTimeout(closeLinks, LEAVE_FLUSH_MS);
       timer.unref?.();
     } else {
@@ -9162,9 +12873,10 @@ var PartialMesh = class {
     for (const handlers of this.eventHandlers.values()) {
       handlers.clear();
     }
-    return announced ? LEAVE_FLUSH_MS : 0;
+    return announced2 ? LEAVE_FLUSH_MS : 0;
   }
 };
+var APPS_ROOM = "pigeon-apps";
 var RELAY_SCORES_PAYLOAD_TYPE = "pp-relay-scores";
 var RELAY_SCORE_SHARE_MS = 10 * 6e4;
 var PeerPigeonNode = class _PeerPigeonNode {
@@ -9178,7 +12890,12 @@ var PeerPigeonNode = class _PeerPigeonNode {
     this.started = false;
     this.relayScoreTimer = null;
     this.useServers = false;
-    const { gossip = {}, crypto = {}, storage = false, ...meshOptions } = options;
+    /** Swarm messages (BLOB_SWARM_TYPE) go here, not to the app's 'message' listeners. */
+    this.swarmHandler = null;
+    this.mediaStreams = null;
+    this.fileShares = null;
+    const { gossip = {}, crypto: crypto2 = {}, storage = false, listApp = {}, ...meshOptions } = options;
+    this.listAppOption = listApp;
     this.mesh = new PartialMesh(meshOptions);
     this.gossip = new GossipProtocol(this.mesh, gossip);
     this.storageOptions = storage;
@@ -9198,14 +12915,14 @@ var PeerPigeonNode = class _PeerPigeonNode {
         return this.gossip.sendDirect(to, { __ppType: MESH_SIGNAL_PAYLOAD_TYPE, envelope }) !== null;
       }
     });
-    if (crypto === false) {
+    if (crypto2 === false) {
       this.crypto = null;
     } else {
       const networkId = String(meshOptions.networkId ?? meshOptions.sessionId ?? "peerpigeon").trim();
       const sessionId = String(meshOptions.sessionId ?? "default-session").trim();
       this.crypto = new PeerPigeonCryptoProtocol(this.mesh, this.gossip, {
-        ...crypto,
-        roomId: String(crypto.roomId ?? `${networkId}:${sessionId}`).trim()
+        ...crypto2,
+        roomId: String(crypto2.roomId ?? `${networkId}:${sessionId}`).trim()
       });
     }
     this.bindComponentEvents();
@@ -9240,8 +12957,12 @@ var PeerPigeonNode = class _PeerPigeonNode {
         if (useServers) this.storage.expectServers();
       }
       await this.mesh.init();
-      if (this.storage && this.useServers) this.linking = this.linkServers().catch(() => {
-      });
+      if (this.storage && this.useServers) {
+        this.linking = this.linkServers().catch(() => {
+        });
+        void this.linking.then(() => this.listInDirectory()).catch(() => {
+        });
+      }
     } catch (error) {
       this.started = false;
       throw error;
@@ -9278,7 +12999,8 @@ var PeerPigeonNode = class _PeerPigeonNode {
       sessionId: name,
       dbName: `${String(dbName ?? "peerpigeon-storage-v1")}:${name}`,
       signingKeys: options.signingKeys !== void 0 ? options.signingKeys : own,
-      ...options.owner ? { owner: options.owner } : {}
+      ...options.owner ? { owner: options.owner } : {},
+      ...options.search !== void 0 ? { search: options.search } : {}
     });
     await storage.init();
     this.openedStorages.add(storage);
@@ -9291,15 +13013,80 @@ var PeerPigeonNode = class _PeerPigeonNode {
     }
     return storage;
   }
+  /**
+   * List this app in the mesh's directory (APPS_ROOM), so consoles find it: one record a month per network and
+   * site, written by the first visitor who finds none (a record belongs to whoever wrote it first). Browsers on
+   * https sites only: not a local or test address, not Node.
+   */
+  async listInDirectory() {
+    if (this.listAppOption === false || !this.storage || !this.serverLink) return;
+    const where = globalThis.location;
+    if (!where || where.protocol !== "https:" || !where.host || !where.origin) return;
+    const host = String(where.hostname ?? "").toLowerCase();
+    if (!host || host === "localhost" || /\.(localhost|test|local|internal)$/.test(host) || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0$|\[)/.test(host)) return;
+    const network = String(this.mesh.getConfig().networkId ?? "");
+    if (!network) return;
+    const month = (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
+    const key = `app/${network}/${where.host}/${month}`;
+    const mark = `peerpigeon:listed:${key}`;
+    const store = globalThis.localStorage;
+    try {
+      if (store?.getItem(mark)) return;
+    } catch {
+    }
+    const until = Date.now() + 3e4;
+    while (!await this.serverLink.hasServers().catch(() => false) && Date.now() < until) await new Promise((r) => setTimeout(r, 1e3));
+    const doc = globalThis.document;
+    const name = String(this.listAppOption.name ?? doc?.title ?? network).trim().slice(0, 80) || network;
+    const room = await this.openStorage(APPS_ROOM);
+    try {
+      const there = await room.retrieve("public", key, { timeoutMs: 5e3 }).catch(() => null);
+      if (!there) await room.put("public", key, { v: 1, network, url: where.origin, name, at: Date.now() }, { waitForServers: true });
+      try {
+        store?.setItem(mark, String(Date.now()));
+      } catch {
+      }
+    } finally {
+      await room.close().catch(() => {
+      });
+      this.openedStorages.delete(room);
+    }
+  }
+  /** This node as the storage link's swarm uses it: reserved direct messages to linked neighbours only. */
+  swarmHost() {
+    return {
+      getConnectedPeers: () => this.mesh.getConnectedPeers(),
+      sendDirect: (peerId, data) => {
+        try {
+          return this.gossip.sendDirect(peerId, data, { connectedOnly: true }) !== null;
+        } catch {
+          return false;
+        }
+      },
+      sendBytes: (peerId, meta, bytes) => this.mesh.sendBytes(peerId, meta, bytes),
+      onMessage: (handler) => {
+        this.swarmHandler = handler;
+      },
+      onPeerGone: (handler) => {
+        this.mesh.on("peer:disconnected", handler);
+      }
+    };
+  }
+  /** Whether this node's relay answers now (not only being tried). */
+  relayAnswers() {
+    const client = this.mesh.signalingClient;
+    return !!this.currentRelay() && (client?.isConnected?.() ?? true);
+  }
   async linkServers() {
-    const until = Date.now() + 2e4;
-    while (!this.currentRelay() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
+    const until = Date.now() + 3e4;
+    while (!this.relayAnswers() && Date.now() < until && this.storage) await new Promise((r) => setTimeout(r, 200));
     if (!this.storage || this.serverLink) return;
     const relay = this.currentRelay();
     const signaling = relay ? { ...this.signalingOptions, signalingServer: relay, signalingServers: [relay], automaticSignalingServer: false } : this.signalingOptions;
     this.serverLink = new StorageServerLink(_PeerPigeonNode.serverScopeNode(signaling, { dialRoles: [] }));
     const role = this.getConfig().role;
     this.serverLink.role = typeof role === "string" && role ? role : null;
+    this.serverLink.swarm(this.swarmHost());
     await this.storage.attachServers(this.serverLink);
     await this.serverLink.start();
   }
@@ -9349,6 +13136,26 @@ var PeerPigeonNode = class _PeerPigeonNode {
   }
   getDiscoveredPeers() {
     return this.mesh.getDiscoveredPeers();
+  }
+  /**
+   * Files shared in the room, peer to peer: share a file, list the room's, download one from the peers
+   * that have it (checked piece by piece against its ID). Relays never carry them. Made on first use.
+   */
+  get files() {
+    if (!this.fileShares) this.fileShares = new FileShares(this);
+    return this.fileShares;
+  }
+  /**
+   * Media streams in the room, with peers as forwarders (a virtual SFU): publish a camera track, watch a
+   * stream. Video goes over side channels on the peers' own links; relays never carry it. Made on first use.
+   */
+  get media() {
+    if (!this.mediaStreams) this.mediaStreams = new MediaStreams(this);
+    return this.mediaStreams;
+  }
+  /** Another data channel on the WebRTC link to a neighbour (see PartialMesh.openSideChannel). */
+  openSideChannel(peerId, name, init) {
+    return this.mesh.openSideChannel(peerId, name, init);
   }
   /** The role a relay listed this peer with, or null. */
   getPeerRole(peerId) {
@@ -9429,6 +13236,18 @@ var PeerPigeonNode = class _PeerPigeonNode {
     return this.serverLink;
   }
   /**
+   * A pages store (src/pages.ts): a sorted key/value store of any size with full text search, its pages kept on
+   * the storage servers. name: which pages store (every device that opens the name opens the same one);
+   * passphrase: encrypt it on this device (readers need the same one). Needs storage servers.
+   */
+  async openPages(name, options = {}) {
+    const room = await this.openStorage(`pages:${String(name ?? "").trim()}`);
+    const until = Date.now() + 2e4;
+    while (!this.serverLink && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+    if (!this.serverLink) throw new Error("A pages store needs storage servers, and none are linked");
+    return new PeerPigeonPages(room, this.serverLink, { ...options, name }).load();
+  }
+  /**
    * A node in the storage servers' scope, on the same relays as this one: for
    * a server (role 'storage', dialing other servers) or a peer's link to them.
    */
@@ -9468,6 +13287,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
     }
     if (this.storage) await this.storage.close();
     this.storage = null;
+    this.mediaStreams?.destroy();
+    this.mediaStreams = null;
+    this.fileShares?.destroy();
+    this.fileShares = null;
     this.crypto?.destroy();
     this.gossip.destroy();
     const flushMs = this.mesh.destroy();
@@ -9520,6 +13343,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
         if (Array.isArray(relayScores.scores)) this.mesh.getRelayScores().mergeShared(message.from, relayScores.scores);
         return;
       }
+      if (message.data?.__ppType === BLOB_SWARM_TYPE) {
+        this.swarmHandler?.(message.from, message.data);
+        return;
+      }
       if (this.isReservedPayload(message.data)) return;
       this.emit("message", {
         kind: "direct",
@@ -9533,6 +13360,10 @@ var PeerPigeonNode = class _PeerPigeonNode {
       });
     });
     this.mesh.on("peer:bytes", ({ peerId, meta, bytes }) => {
+      if (meta?.__ppType === BLOB_SWARM_TYPE) {
+        this.swarmHandler?.(peerId, { ...meta, bytes });
+        return;
+      }
       this.emit("message", { kind: "direct", data: { ...meta, bytes }, encrypted: false, local: false, fromPeerId: peerId, messageId: "", hops: 0, message: null });
     });
     this.gossip.on("deliveryProgress", (status) => this.emit("deliveryProgress", status));
@@ -9572,7 +13403,7 @@ var PeerPigeonNode = class _PeerPigeonNode {
     if (PeerPigeonCryptoProtocol.isProtocolPayload(data)) return true;
     if (!data || typeof data !== "object") return false;
     const type = data.__ppType;
-    return typeof type === "string" && (type.startsWith("pp-storage-") || type.startsWith("pp-signal-") || type.startsWith("pp-relay-"));
+    return typeof type === "string" && (type.startsWith("pp-storage-") || type.startsWith("pp-signal-") || type.startsWith("pp-relay-") || type.startsWith("pp-media-") || type.startsWith("pp-files-") || type.startsWith("pp-blob-"));
   }
   emitError(error) {
     this.emit("error", error instanceof Error ? error : new Error(String(error)));
@@ -9588,11 +13419,17 @@ var PeerPigeonNode = class _PeerPigeonNode {
 };
 var index_default = PartialMesh;
 export {
+  APPS_ROOM,
+  BLOB_SWARM_TYPE,
   DEFAULT_CLOSE_SIGNALING_RELAY_COUNT,
   DEFAULT_SIGNALING_SERVERS,
+  FileShares,
   GossipProtocol,
+  IndexedDbBlobCache,
   MAX_BLOB_BYTES,
   MESH_SIGNAL_PAYLOAD_TYPE,
+  MediaStreams,
+  MemoryBlobCache,
   MemoryRoomStatsStore,
   MemoryServerRecordStore,
   NEGOTIATION_ACTIVE_ICE_DEADLINE_MS,
@@ -9601,6 +13438,7 @@ export {
   PartialMesh,
   PeerPigeonCryptoProtocol,
   PeerPigeonNode,
+  PeerPigeonPages,
   PeerPigeonStorage,
   RELAY_CANDIDATES,
   RELAY_SCORE_STORAGE_KEY,
@@ -9627,6 +13465,8 @@ export {
   openBlob,
   ownedRoomOf,
   packPoints,
+  pagesTerm,
+  pagesWords,
   rankSignalingServersByDistance,
   reachableFromThisPage,
   relayDisplayName,

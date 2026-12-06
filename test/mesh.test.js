@@ -25,7 +25,9 @@ async function startRelay(t) {
   const [major, minor] = process.versions.node.split('.').map(Number);
   const flags = major === 22 && minor < 13 ? ['--experimental-sqlite'] : [];
   const relay = spawn(process.execPath, [...flags, '--no-warnings', RELAY], {
-    env: { ...process.env, PORT: String(port), FREERTC_FEDERATION: 'off', FREERTC_DATA_DIR: mkdtempSync(path.join(tmpdir(), 'wurl-relay-')) },
+    // Direct connections and LAN beacons off: those take one fixed UDP port per machine, and these
+    // relays run at once (a second relay on the same port crashed natively).
+    env: { ...process.env, PORT: String(port), FREERTC_FEDERATION: 'off', FREERTC_DIRECT: 'off', FREERTC_LAN: 'off', FREERTC_DATA_DIR: mkdtempSync(path.join(tmpdir(), 'wurl-relay-')) },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   t.after(async () => {
