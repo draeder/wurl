@@ -801,6 +801,8 @@ interface MeshLike {
     getClientId(): string | null;
     /** This peer's identity (its peer ID is a hash of its key): it signs what this peer originates. */
     getPeerIdentity?(): SigningIdentity | null;
+    /** 'transition' (default): unsigned messages from peers that have never signed are still taken. */
+    getIdentityMode?(): 'transition' | 'required';
     getConnectedPeers(): string[];
     /** Smoothed round trip of the link to a neighbour, ms; null when not measured yet. */
     getLinkRttMs?(peerId: string): number | null;
@@ -909,7 +911,12 @@ declare class GossipProtocol {
     /** Messages refused because the peer they name did not sign them. */
     private forgedMessages;
     getForgedMessageCount(): number;
-    /** Whether this peer should take a message said to be from `sender`, signed as given. */
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    private readonly signers;
+    /**
+     * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+     * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+     */
     private signatureHolds;
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
     /**
@@ -1735,6 +1742,7 @@ interface CryptoMeshLike {
         publicKey: string;
         privateKey: string;
     } | null;
+    getIdentityMode?(): 'transition' | 'required';
 }
 interface CryptoGossipLike {
     broadcast(data: unknown, metadata?: Record<string, unknown>, options?: GossipBroadcastOptions): string;
@@ -1780,7 +1788,12 @@ declare class PeerPigeonCryptoProtocol {
     /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
     private signedLocalInfo;
     private signLocalInfo;
-    /** Keys another peer hands out count only when that peer's identity signed them. */
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    private readonly signedKeyPeers;
+    /**
+     * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+     * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+     */
     private acceptPublicInfo;
     constructor(mesh: CryptoMeshLike, gossip: CryptoGossipLike, options: PeerPigeonCryptoOptions);
     init(): Promise<void>;
@@ -2357,6 +2370,12 @@ interface PartialMeshConfig {
      */
     role?: string | null;
     /**
+     * How strictly other peers are held to their IDs (freertc's peer identity). 'transition' (default):
+     * a peer that has signed is never taken unsigned again, and an older peer's unsigned messages still
+     * are. 'required': only signed ones. Switch to 'required' once every peer signs.
+     */
+    identityMode?: 'transition' | 'required';
+    /**
      * Which roles this peer dials on its own: null (default) dials any peer;
      * ['storage'] only peers listed with that role; [] none at all (it still
      * answers dials, and connectToPeer still dials anyone).
@@ -2548,6 +2567,9 @@ type PartialMeshEvents = {
 };
 declare class PartialMesh {
     private config;
+    private readonly identityMode;
+    /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+    getIdentityMode(): 'transition' | 'required';
     private readonly role;
     private readonly dialRoles;
     private peers;
@@ -2865,7 +2887,10 @@ declare class PartialMesh {
     private signedOwnRecord;
     /** The key each peer's verified record named (the one it signs its capacity and links with). */
     private readonly memberKeyById;
-    /** Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test). */
+    /**
+     * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+     * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+     */
     private signedBy;
     private isMembershipRecordNewer;
     private mergeMembershipRecord;

@@ -1,4 +1,4 @@
-// PeerPigeon 6ade912 (https://github.com/PeerPigeon/PeerPigeon), its built dist/index.js.
+// PeerPigeon 65e7e72 (https://github.com/PeerPigeon/PeerPigeon), its built dist/index.js.
 // Refresh with: npm run vendor:peerpigeon (copies ../PeerPigeon/dist/index.js).
 // src/index.ts
 import { isDirectRelayUrl, lookupDirectRelays, directRelayChannel, directoryRecordUrl, DEFAULT_DIRECTORY_NAME, createPeerIdentity, isPeerIdentity } from "freertc/client";
@@ -103,6 +103,7 @@ var FreeRTCClientAdapter = class {
     }
     this.signalUrls = normalizedSignalUrls;
     this.role = options?.role ?? null;
+    this.identityMode = options?.identityMode ?? "transition";
     this.networkId = options?.networkId ?? "default-session";
     this.roomId = options?.roomId ?? this.networkId;
     this.identity = options?.identity ?? null;
@@ -220,6 +221,7 @@ var FreeRTCClientAdapter = class {
     const isCurrentClient = () => this.clientGeneration === generation && !this.intentionallyDisconnected;
     nextClient = createSignalingClient({
       identity: this.identity,
+      identityMode: this.identityMode,
       peerId: this.requestedPeerId,
       networkId: this.networkId,
       roomId: this.roomId,
@@ -1146,6 +1148,8 @@ var _GossipProtocol = class _GossipProtocol {
     this.peers = /* @__PURE__ */ new Map();
     /** Messages refused because the peer they name did not sign them. */
     this.forgedMessages = 0;
+    /** Peers that have signed: from then on nothing unsigned is taken "from" them. */
+    this.signers = /* @__PURE__ */ new Set();
     this.lastSummaryByPeer = /* @__PURE__ */ new Map();
     this.initialSpreadRepairAtMs = 0;
     this.mesh = mesh;
@@ -1246,10 +1250,18 @@ var _GossipProtocol = class _GossipProtocol {
   getForgedMessageCount() {
     return this.forgedMessages;
   }
-  /** Whether this peer should take a message said to be from `sender`, signed as given. */
+  /**
+   * Whether this peer should take a message said to be from `sender`, signed as given. In transition an
+   * unsigned one (an older peer's) is taken unless its sender has signed before; a bad signature never is.
+   */
   signatureHolds(sender, text, sig, key) {
     if (!this.ownIdentity()) return true;
-    if (sender && signedByPeer(sender, text, sig, key)) return true;
+    if (sig === void 0 && key === void 0 && sender && this.mesh.getIdentityMode?.() !== "required" && !this.signers.has(sender)) return true;
+    if (sender && signedByPeer(sender, text, sig, key)) {
+      if (this.signers.size > 1e4) this.signers.clear();
+      this.signers.add(sender);
+      return true;
+    }
     this.forgedMessages += 1;
     return false;
   }
@@ -7649,6 +7661,8 @@ var PeerPigeonCryptoProtocol = class {
     };
     /** This peer's keys, signed by its identity, for the peer ID they were signed for. */
     this.signedLocalInfo = null;
+    /** Peers whose keys came signed: from then on unsigned keys "from" them are not taken. */
+    this.signedKeyPeers = /* @__PURE__ */ new Set();
     this.keyRequestedAt = /* @__PURE__ */ new Map();
     const roomId = String(options.roomId ?? "").trim();
     if (!roomId) throw new Error("PeerPigeonCryptoProtocol requires a non-empty roomId");
@@ -7679,9 +7693,17 @@ var PeerPigeonCryptoProtocol = class {
     };
     this.signedLocalInfo = { ...info, idKey: identity.publicKey, idSig: await signMessage2(publicInfoText(info), identity.privateKey) };
   }
-  /** Keys another peer hands out count only when that peer's identity signed them. */
+  /**
+   * Keys another peer hands out count only when that peer's identity signed them. In transition an older
+   * peer's unsigned keys are still taken, unless keys signed by that peer have come before.
+   */
   async acceptPublicInfo(payload) {
     if (payload.from === this.mesh.getClientId()) return;
+    if (payload.idKey === void 0 && payload.idSig === void 0) {
+      const transition = !this.mesh.getPeerIdentity?.() || this.mesh.getIdentityMode?.() !== "required";
+      if (transition && !this.signedKeyPeers.has(payload.from)) this.upsertPublicKey(payload.from, payload);
+      return;
+    }
     if (typeof payload.idKey !== "string" || typeof payload.idSig !== "string" || !Number.isFinite(payload.timestamp)) return;
     try {
       if (await peerIdOf(payload.idKey) !== payload.from) return;
@@ -7689,6 +7711,7 @@ var PeerPigeonCryptoProtocol = class {
     } catch {
       return;
     }
+    this.signedKeyPeers.add(payload.from);
     this.upsertPublicKey(payload.from, payload);
   }
   async init() {
@@ -10404,6 +10427,7 @@ var PartialMesh = class {
     const signalingServers = configuredSignalingServers.length > 0 ? configuredSignalingServers : [...DEFAULT_SIGNALING_SERVERS];
     this.role = typeof config.role === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(config.role) ? config.role : null;
     this.dialRoles = Array.isArray(config.dialRoles) ? new Set(config.dialRoles.map(String)) : null;
+    this.identityMode = config.identityMode === "required" ? "required" : "transition";
     this.config = {
       minPeers: config.minPeers ?? 2,
       maxPeers: config.maxPeers ?? 10,
@@ -10465,6 +10489,10 @@ var PartialMesh = class {
       "mesh:graph"
     ];
     events.forEach((event) => this.eventHandlers.set(event, /* @__PURE__ */ new Set()));
+  }
+  /** 'transition' or 'required' (PartialMeshConfig.identityMode). */
+  getIdentityMode() {
+    return this.identityMode;
   }
   /** This peer's identity, to sign as it (the crypto layer binds its keys to the peer ID with it). */
   getPeerIdentity() {
@@ -11227,6 +11255,7 @@ var PartialMesh = class {
       networkId: this.config.networkId,
       roomId: this.config.sessionId,
       identity,
+      identityMode: this.identityMode,
       peerId: requestedPeerId,
       previousPeerId,
       previousIdentity,
@@ -12135,7 +12164,8 @@ var PartialMesh = class {
       signalingServers: [...this.config.signalingServers],
       iceServers: this.config.iceServers ? this.config.iceServers.map((server) => ({ ...server })) : null,
       role: this.role,
-      dialRoles: this.dialRoles ? [...this.dialRoles] : null
+      dialRoles: this.dialRoles ? [...this.dialRoles] : null,
+      identityMode: this.identityMode
     };
   }
   /**
@@ -12382,9 +12412,13 @@ var PartialMesh = class {
     if (!identity || identity.peerId !== record.peerId) return record;
     return { ...record, key: identity.publicKey, sig: signAsPeer(memberText(record), identity.privateKey) };
   }
-  /** Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test). */
+  /**
+   * Whether a peer's statement about itself is its own: always, for a peer that has no identity (a test).
+   * In transition an unsigned one (an older peer's) is taken unless that peer has signed before.
+   */
   signedBy(peerId, text, sig, key) {
     if (!this.peerIdentity) return true;
+    if (sig === void 0 && key == null && this.identityMode !== "required") return !this.memberKeyById.has(peerId);
     return signedByPeer(peerId, text, sig, key ?? this.memberKeyById.get(peerId));
   }
   isMembershipRecordNewer(incoming, existing) {
@@ -12498,12 +12532,12 @@ var PartialMesh = class {
     const topology = {};
     for (const [peerId, state] of this.peerCapacityById.entries()) {
       if (!all.has(peerId)) continue;
-      if (this.peerIdentity && !state.sig) continue;
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
       capacities[peerId] = [state.maxPeers, state.connectedPeers, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     for (const [peerId, state] of this.peerTopologyById.entries()) {
       if (!all.has(peerId)) continue;
-      if (this.peerIdentity && !state.sig) continue;
+      if (this.peerIdentity && !state.sig && this.identityMode === "required") continue;
       topology[peerId] = [state.signedIds ?? state.connectedPeerIds, state.updatedAt, ...state.sig ? [state.sig] : []];
     }
     if (self) {
@@ -12651,7 +12685,7 @@ var PartialMesh = class {
         departureMerged = true;
       }
     }
-    for (const raw of this.peerIdentity ? [] : incoming) {
+    for (const raw of this.peerIdentity && this.identityMode === "required" ? [] : incoming) {
       const id = this.normalizePeerId(raw);
       if (!id || this.isSelfAlias(id) || this.retiredPeerIds.has(id)) continue;
       const existing = this.membershipRecordsById.get(id);
